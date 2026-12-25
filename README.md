@@ -49,6 +49,26 @@ flowchart TB
 
 ---
 
+## 快速开始（Milestone M0 已落地）
+
+> Windows 首次编译 Flutter 插件需在系统设置中开启一次 **开发者模式**（`start ms-settings:developers`）。
+
+```powershell
+# 1. 校验 Prussian Blossom WCAG 对比度红线
+python scripts/verify_theme.py
+
+# 2. 运行 Rust 核心引擎单元测试（BLAKE3 指纹 / SQLite LWW 同步 / Obsidian 无损导出）
+cd rust/rose_core && cargo test
+
+# 3. 运行 Flutter 静态检查与主题/界面测试
+cd ../../app && flutter analyze && flutter test
+
+# 4. 一键构建 Windows Release 并打包 rose_core.dll
+cd .. && .\scripts\build_windows.ps1 -Mode release
+```
+
+---
+
 ## 文档导航
 
 - 完整产品调研、技术选型、UI 设计规范、子系统架构与路线图见：**[架构与设计指导文档 (`docs/ARCHITECTURE_AND_DESIGN_GUIDE.md`)](./docs/ARCHITECTURE_AND_DESIGN_GUIDE.md)**

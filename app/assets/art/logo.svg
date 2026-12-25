@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="sealBg" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#124270"/>
+      <stop offset="65%" stop-color="#0b2e52"/>
+      <stop offset="100%" stop-color="#061d36"/>
+    </radialGradient>
+    <linearGradient id="petalGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f7fbfd"/>
+      <stop offset="72%" stop-color="#e5f0f6"/>
+      <stop offset="100%" stop-color="#b9d8e8"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a6ddf5"/>
+      <stop offset="50%" stop-color="#7ec4e2"/>
+      <stop offset="100%" stop-color="#4e94b8"/>
+    </linearGradient>
+  </defs>
+  <!-- Circular Prussian-blue seal with ~10% empty margin -->
+  <circle cx="64" cy="64" r="50" fill="url(#sealBg)" stroke="url(#rimGrad)" stroke-width="2.5"/>
+  <circle cx="64" cy="64" r="44.5" fill="none" stroke="#9fd6ed" stroke-opacity="0.28" stroke-width="1"/>
+  <!-- Stylized twig accent -->
+  <path d="M25 89 Q46 77 64 64 Q83 51 101 38" fill="none" stroke="#6aa9c9" stroke-opacity="0.45" stroke-width="2.2" stroke-linecap="round"/>
+  <!-- 5-petal almond blossom -->
+  <g transform="translate(64 64)">
+    <g transform="rotate(0)">
+      <path d="M0 -6 C-11 -11 -15 -27 -5 -33 C-2 -35 0 -31 0 -29 C0 -31 2 -35 5 -33 C15 -27 11 -11 0 -6 Z" fill="url(#petalGrad)"/>
+    </g>
+    <g transform="rotate(72)">
+      <path d="M0 -6 C-11 -11 -15 -27 -5 -33 C-2 -35 0 -31 0 -29 C0 -31 2 -35 5 -33 C15 -27 11 -11 0 -6 Z" fill="url(#petalGrad)"/>
+    </g>
+    <g transform="rotate(144)">
+      <path d="M0 -6 C-11 -11 -15 -27 -5 -33 C-2 -35 0 -31 0 -29 C0 -31 2 -35 5 -33 C15 -27 11 -11 0 -6 Z" fill="url(#petalGrad)"/>
+    </g>
+    <g transform="rotate(216)">
+      <path d="M0 -6 C-11 -11 -15 -27 -5 -33 C-2 -35 0 -31 0 -29 C0 -31 2 -35 5 -33 C15 -27 11 -11 0 -6 Z" fill="url(#petalGrad)"/>
+    </g>
+    <g transform="rotate(288)">
+      <path d="M0 -6 C-11 -11 -15 -27 -5 -33 C-2 -35 0 -31 0 -29 C0 -31 2 -35 5 -33 C15 -27 11 -11 0 -6 Z" fill="url(#petalGrad)"/>
+    </g>
+    <!-- Delicate stamen lines -->
+    <g stroke="#d8b970" stroke-width="1.2" stroke-linecap="round">
+      <line x1="0" y1="0" x2="0" y2="-13"/>
+      <line x1="0" y1="0" x2="9" y2="-9"/>
+      <line x1="0" y1="0" x2="12" y2="2"/>
+      <line x1="0" y1="0" x2="6" y2="11"/>
+      <line x1="0" y1="0" x2="-6" y2="11"/>
+      <line x1="0" y1="0" x2="-12" y2="2"/>
+      <line x1="0" y1="0" x2="-9" y2="-9"/>
+    </g>
+    <!-- Warm gold stamen tips -->
+    <g fill="#ebd08a">
+      <circle cx="0" cy="-13" r="2"/>
+      <circle cx="9" cy="-9" r="1.8"/>
+      <circle cx="12" cy="2" r="1.9"/>
+      <circle cx="6" cy="11" r="1.8"/>
+      <circle cx="-6" cy="11" r="1.8"/>
+      <circle cx="-12" cy="2" r="1.9"/>
+      <circle cx="-9" cy="-9" r="1.8"/>
+    </g>
+    <!-- Center receptacle -->
+    <circle cx="0" cy="0" r="5" fill="#0d355d" stroke="#ebd08a" stroke-width="1.4"/>
+    <circle cx="0" cy="0" r="2.2" fill="#ebd08a"/>
+  </g>
+</svg>

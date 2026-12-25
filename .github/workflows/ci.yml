@@ -1,0 +1,36 @@
+name: RosePDF CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  theme-and-rust:
+    name: Theme WCAG & Rust Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Prussian Blossom WCAG contrast
+        run: python3 scripts/verify_theme.py
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run rose_core tests
+        working-directory: rust/rose_core
+        run: cargo test --verbose
+
+  flutter-app:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Pub get, analyze, and test
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
