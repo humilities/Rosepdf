@@ -4,9 +4,11 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:rosepdf/core/rust_bridge.dart';
 import 'package:rosepdf/features/ink/stylus_ink_overlay.dart';
+import 'package:rosepdf/features/reader/command_palette.dart';
 import 'package:rosepdf/main.dart';
 import 'package:rosepdf/theme/paper_presets.dart';
 import 'package:rosepdf/theme/prussian_blossom_theme.dart';
+import 'package:rosepdf/widgets/mac_motion.dart';
 
 void main() {
   test('Prussian Blossom palettes preserve exact light/dark surface tokens', () {
@@ -49,6 +51,44 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('浅色 · 宣纸'), findsOneWidget);
+  });
+
+  testWidgets('MacSlidingToggle & RoseCommandPalette page jump work smoothly', (
+    tester,
+  ) async {
+    var jumpedPage = 0;
+    var isPaper = false;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: PrussianBlossomTheme.build(PrussianBlossomPalette.light),
+        home: Scaffold(
+          body: Column(
+            children: [
+              MacSlidingToggle(
+                leftLabel: '书籍',
+                rightLabel: '论文',
+                isRightSelected: isPaper,
+                onChanged: (v) => isPaper = v,
+              ),
+              RoseCommandPalette(
+                actions: const [],
+                totalPages: 42,
+                onJumpToPage: (p) => jumpedPage = p,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    await tester.tap(find.text('论文'));
+    await tester.pumpAndSettle();
+    expect(isPaper, isTrue);
+
+    await tester.enterText(find.byType(TextField), '12');
+    await tester.pumpAndSettle();
+    expect(find.text('跳转到第 12 页'), findsOneWidget);
+    expect(jumpedPage, 0);
   });
 
   test('RoseCoreBridge calls Rust rose_core.dll via FFI when built', () {

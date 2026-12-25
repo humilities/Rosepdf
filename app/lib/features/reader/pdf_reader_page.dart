@@ -5,14 +5,16 @@ import 'package:pdfrx/pdfrx.dart';
 import '../../core/rust_bridge.dart';
 import '../../theme/paper_presets.dart';
 import '../../theme/prussian_blossom_theme.dart';
+import '../../widgets/mac_motion.dart';
 import '../ink/stylus_ink_overlay.dart';
 import '../library/library_home_page.dart';
+import 'command_palette.dart';
 import 'paper_tint_filter.dart';
 
-/// Calm, minimalist PDFium reading sanctuary with:
-/// - Auto fit-width across window resize, sidebar toggle, and split view
-/// - Page-anchored normalized vector ink (stays glued on scroll/zoom/split)
-/// - Zen focus mode and quiet floating pen capsule
+/// macOS-tactile & OPPO Pad 5 120Hz PDFium Reading Sanctuary.
+///
+/// Features smooth spring panels, frosted HUD bars, `Ctrl+F` in-PDF full-text
+/// search, `Ctrl+K` command palette, auto-refit split view, and page-anchored ink.
 class PdfReaderPage extends StatefulWidget {
   const PdfReaderPage({
     super.key,
@@ -40,12 +42,17 @@ class PdfReaderPage extends StatefulWidget {
 class _PdfReaderPageState extends State<PdfReaderPage> {
   final PdfViewerController _primaryController = PdfViewerController();
   final PdfViewerController _secondaryController = PdfViewerController();
+  late final PdfTextSearcher _textSearcher;
+
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocus = FocusNode();
 
   late PaperTintPreset _paperPreset;
   late bool _isPaperMode;
   bool _showOutline = false;
   bool _splitView = false;
   bool _zenMode = false;
+  bool _showSearch = false;
 
   // Ink tool state
   bool _inkMode = false;
@@ -66,6 +73,21 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     super.initState();
     _paperPreset = widget.initialPreset;
     _isPaperMode = widget.entry.isPaper;
+    _textSearcher = PdfTextSearcher(_primaryController)
+      ..addListener(_onSearchUpdated);
+  }
+
+  @override
+  void dispose() {
+    _textSearcher.removeListener(_onSearchUpdated);
+    _textSearcher.dispose();
+    _searchController.dispose();
+    _searchFocus.dispose();
+    super.dispose();
+  }
+
+  void _onSearchUpdated() {
+    if (mounted) setState(() {});
   }
 
   Future<void> _loadOutline(PdfDocument doc) async {
@@ -91,10 +113,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     controller.setZoom(controller.centerPosition, target);
   }
 
-  void _toggleSplitView() {
-    setState(() => _splitView = !_splitView);
+  void _scheduleRefit() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 60), () {
+      Future.delayed(const Duration(milliseconds: 120), () {
         if (!mounted) return;
         _fitWidth(_primaryController);
         if (_splitView) _fitWidth(_secondaryController);
@@ -102,15 +123,38 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     });
   }
 
+  void _toggleSplitView() {
+    setState(() => _splitView = !_splitView);
+    _scheduleRefit();
+  }
+
   void _toggleOutline() {
     setState(() => _showOutline = !_showOutline);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 60), () {
-        if (!mounted) return;
-        _fitWidth(_primaryController);
-        if (_splitView) _fitWidth(_secondaryController);
-      });
+    _scheduleRefit();
+  }
+
+  void _openSearch() {
+    setState(() {
+      _showSearch = true;
+      _zenMode = false;
     });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _searchFocus.requestFocus();
+    });
+  }
+
+  void _closeSearch() {
+    setState(() => _showSearch = false);
+    _searchController.clear();
+    _textSearcher.resetTextSearch();
+  }
+
+  void _stepSearchMatch(int delta) {
+    final total = _textSearcher.matches.length;
+    if (total == 0) return;
+    final current = _textSearcher.currentIndex ?? -1;
+    final next = (current + delta + total) % total;
+    _textSearcher.goToMatchOfIndex(next);
   }
 
   void _copyObsidianDeepLink() {
@@ -121,10 +165,91 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         behavior: SnackBarBehavior.floating,
-        width: 380,
+        width: 320,
         content: Text('已复制 Obsidian 回链 · p.$_currentPage'),
         duration: const Duration(seconds: 2),
       ),
+    );
+  }
+
+  void _openCommandPalette() {
+    RoseCommandPalette.show(
+      context,
+      totalPages: _totalPages,
+      onJumpToPage: (page) {
+        if (_primaryController.isReady) {
+          _primaryController.goToPage(pageNumber: page);
+        }
+      },
+      actions: [
+        PaletteAction(
+          icon: Icons.search_rounded,
+          title: '页内全文搜索',
+          shortcut: 'Ctrl+F',
+          keywords: 'search find 搜索 查找',
+          onExecute: _openSearch,
+        ),
+        PaletteAction(
+          icon: Icons.vertical_split_outlined,
+          title: _splitView ? '关闭同文档分屏' : '开启同文档分屏对照',
+          shortcut: 'Ctrl+\\',
+          keywords: 'split 分屏 对照',
+          onExecute: _toggleSplitView,
+        ),
+        PaletteAction(
+          icon: Icons.toc_rounded,
+          title: _showOutline ? '收起目录大纲' : '展开目录大纲',
+          shortcut: 'Ctrl+B',
+          keywords: 'toc outline 目录 大纲',
+          onExecute: _toggleOutline,
+        ),
+        PaletteAction(
+          icon: Icons.fit_screen_outlined,
+          title: '页面适应宽度',
+          shortcut: 'Ctrl+0',
+          keywords: 'fit width zoom 适应 缩放',
+          onExecute: () {
+            _fitWidth(_primaryController);
+            if (_splitView) _fitWidth(_secondaryController);
+          },
+        ),
+        PaletteAction(
+          icon: Icons.edit_outlined,
+          title: _inkMode ? '退出手写批注' : '开启手写批注',
+          keywords: 'ink pen stylus 手写 批注',
+          onExecute: () => setState(() => _inkMode = !_inkMode),
+        ),
+        PaletteAction(
+          icon: Icons.fullscreen_rounded,
+          title: _zenMode ? '退出专注模式' : '进入专注模式（隐藏顶栏）',
+          keywords: 'zen focus fullscreen 专注 全屏',
+          onExecute: () => setState(() => _zenMode = !_zenMode),
+        ),
+        PaletteAction(
+          icon: Icons.link_rounded,
+          title: '复制 Obsidian 双向回链',
+          keywords: 'obsidian link uri 回链 链接',
+          onExecute: _copyObsidianDeepLink,
+        ),
+        PaletteAction(
+          icon: widget.isDark
+              ? Icons.wb_sunny_outlined
+              : Icons.nights_stay_outlined,
+          title: widget.isDark ? '切换为浅色 · 宣纸青花' : '切换为深色 · 普鲁士蓝晒',
+          keywords: 'theme dark light 主题 深色 浅色',
+          onExecute: widget.onToggleDark,
+        ),
+        for (final preset in PaperTintPreset.values)
+          PaletteAction(
+            icon: Icons.palette_outlined,
+            title: '纸面色调：${preset.label}',
+            keywords: 'paper tint ${preset.id} 纸面 护眼',
+            onExecute: () {
+              setState(() => _paperPreset = preset);
+              widget.onPaperPresetChanged(preset);
+            },
+          ),
+      ],
     );
   }
 
@@ -163,10 +288,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         ? _inkSemantic.highlightFor(brightness)
         : _inkSemantic.inkFor(brightness);
 
-    // When drawing with mouse/touch (palm rejection OFF), disable pan/scale so
-    // drawing strokes never fights the scroll container.
-    // On Android tablets with palm rejection ON, fingers still pan/zoom freely
-    // while the stylus draws exclusively.
     final allowPanZoom = !_inkMode || _palmRejection;
 
     return ClipRect(
@@ -182,14 +303,19 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           ),
           panEnabled: allowPanZoom,
           scaleEnabled: allowPanZoom,
+          matchTextColor: const Color(0x66EBD08A),
+          activeMatchTextColor: const Color(0x997EC4E2),
           pageImageColorFilter: PaperTintFilter.colorFilterFor(_paperPreset),
           pageDropShadow: BoxShadow(
             color: p.isDark
                 ? const Color(0x45000000)
-                : const Color(0x18102A43),
-            blurRadius: 12,
-            offset: const Offset(0, 3),
+                : const Color(0x16102A43),
+            blurRadius: 14,
+            offset: const Offset(0, 4),
           ),
+          pagePaintCallbacks: [
+            if (isPrimary) _textSearcher.pageTextMatchPaintCallback,
+          ],
           onViewerReady: (document, ctrl) {
             if (isPrimary) {
               _loadOutline(document);
@@ -210,7 +336,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
               setState(() => _currentPage = pageNumber);
             }
           },
-          // Page-anchored vector ink overlay (glued to pageRect coordinates!)
           pageOverlaysBuilder: (context, pageRect, page) => [
             Positioned.fill(
               child: PageInkOverlay(
@@ -239,6 +364,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         InkWell(
           borderRadius: BorderRadius.circular(6),
           onTap: () {
+            MacMotion.hapticTick();
             final dest = node.dest;
             if (dest != null) {
               _primaryController.goToDest(dest);
@@ -269,438 +395,617 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     final hasCurrentPageInk =
         (_strokesByPage[_currentPage]?.isNotEmpty ?? false);
 
-    return Scaffold(
-      backgroundColor: p.background,
-      body: Column(
-        children: [
-          // Quiet 44px Reading Header (hidden completely in Zen Focus Mode)
-          if (!_zenMode)
-            Container(
-              height: 44,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              decoration: BoxDecoration(
-                color: p.sidebar,
-                border: Border(bottom: BorderSide(color: p.border)),
-              ),
-              child: Row(
-                children: [
-                  _BarIconButton(
-                    icon: Icons.arrow_back_rounded,
-                    tooltip: '返回书库',
-                    onPressed: () => Navigator.of(context).pop(),
+    final matchCount = _textSearcher.matches.length;
+    final matchDisplay = _searchController.text.isEmpty
+        ? ''
+        : (matchCount == 0
+            ? '0 / 0'
+            : '${(_textSearcher.currentIndex ?? 0) + 1} / $matchCount');
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _openSearch,
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true):
+            _openCommandPalette,
+        const SingleActivator(LogicalKeyboardKey.keyB, control: true):
+            _toggleOutline,
+        const SingleActivator(LogicalKeyboardKey.backslash, control: true):
+            _toggleSplitView,
+        const SingleActivator(LogicalKeyboardKey.digit0, control: true): () {
+          _fitWidth(_primaryController);
+          if (_splitView) _fitWidth(_secondaryController);
+        },
+        const SingleActivator(LogicalKeyboardKey.equal, control: true): () =>
+            _zoomBy(_primaryController, 1.18),
+        const SingleActivator(LogicalKeyboardKey.minus, control: true): () =>
+            _zoomBy(_primaryController, 0.85),
+        const SingleActivator(LogicalKeyboardKey.escape): () {
+          if (_showSearch) {
+            _closeSearch();
+          } else if (_zenMode) {
+            setState(() => _zenMode = false);
+          } else if (_inkMode) {
+            setState(() => _inkMode = false);
+          }
+        },
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: p.background,
+          body: Column(
+            children: [
+              // Animated macOS unified compact 44px header
+              AnimatedContainer(
+                duration: MacMotion.panel,
+                curve: MacMotion.spring,
+                height: _zenMode ? 0 : 44,
+                clipBehavior: Clip.hardEdge,
+                decoration: BoxDecoration(
+                  color: p.sidebar,
+                  border: Border(
+                    bottom: BorderSide(
+                      color: _zenMode ? Colors.transparent : p.border,
+                    ),
                   ),
-                  _BarIconButton(
-                    icon: Icons.toc_rounded,
-                    tooltip: '目录',
-                    active: _showOutline,
-                    onPressed: _toggleOutline,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
+                ),
+                child: AnimatedOpacity(
+                  duration: MacMotion.micro,
+                  opacity: _zenMode ? 0.0 : 1.0,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
                     child: Row(
                       children: [
-                        Flexible(
-                          child: Text(
-                            widget.entry.title,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodyMedium
-                                ?.copyWith(
-                                  fontWeight: FontWeight.w500,
-                                  fontSize: 13.5,
+                        MacIconButton(
+                          icon: Icons.arrow_back_rounded,
+                          tooltip: '返回书库',
+                          onPressed: () => Navigator.of(context).pop(),
+                        ),
+                        MacIconButton(
+                          icon: Icons.toc_rounded,
+                          tooltip: '目录 (Ctrl+B)',
+                          active: _showOutline,
+                          onPressed: _toggleOutline,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  widget.entry.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyMedium
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w500,
+                                        fontSize: 13.5,
+                                      ),
                                 ),
+                              ),
+                              const SizedBox(width: 10),
+                              Text(
+                                _totalPages > 0
+                                    ? '$_currentPage / $_totalPages'
+                                    : '$_currentPage',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .labelMedium
+                                    ?.copyWith(
+                                      color: p.mutedForeground,
+                                      fontSize: 12,
+                                    ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(width: 10),
-                        Text(
-                          _totalPages > 0
-                              ? '$_currentPage / $_totalPages'
-                              : '$_currentPage',
-                          style: Theme.of(context)
-                              .textTheme
-                              .labelMedium
-                              ?.copyWith(
-                                color: p.mutedForeground,
-                                fontSize: 12,
-                              ),
+
+                        // Compact zoom controls
+                        MacIconButton(
+                          icon: Icons.remove_rounded,
+                          tooltip: '缩小 (Ctrl+-)',
+                          onPressed: () => _zoomBy(_primaryController, 0.85),
                         ),
-                      ],
-                    ),
-                  ),
+                        MacIconButton(
+                          icon: Icons.fit_screen_outlined,
+                          tooltip: '适应宽度 (Ctrl+0)',
+                          onPressed: () {
+                            _fitWidth(_primaryController);
+                            if (_splitView) _fitWidth(_secondaryController);
+                          },
+                        ),
+                        MacIconButton(
+                          icon: Icons.add_rounded,
+                          tooltip: '放大 (Ctrl+=)',
+                          onPressed: () => _zoomBy(_primaryController, 1.18),
+                        ),
+                        Container(
+                          width: 1,
+                          height: 15,
+                          margin: const EdgeInsets.symmetric(horizontal: 6),
+                          color: p.border,
+                        ),
 
-                  // Compact Zoom & Fit-Width
-                  _BarIconButton(
-                    icon: Icons.remove_rounded,
-                    tooltip: '缩小',
-                    onPressed: () => _zoomBy(_primaryController, 0.85),
-                  ),
-                  _BarIconButton(
-                    icon: Icons.fit_screen_outlined,
-                    tooltip: '适应宽度',
-                    onPressed: () {
-                      _fitWidth(_primaryController);
-                      if (_splitView) _fitWidth(_secondaryController);
-                    },
-                  ),
-                  _BarIconButton(
-                    icon: Icons.add_rounded,
-                    tooltip: '放大',
-                    onPressed: () => _zoomBy(_primaryController, 1.18),
-                  ),
-                  Container(
-                    width: 1,
-                    height: 16,
-                    margin: const EdgeInsets.symmetric(horizontal: 6),
-                    color: p.border,
-                  ),
+                        // Smooth macOS sliding Book / Paper toggle
+                        MacSlidingToggle(
+                          leftLabel: '书籍',
+                          rightLabel: '论文',
+                          isRightSelected: _isPaperMode,
+                          onChanged: (isPaper) {
+                            setState(() => _isPaperMode = isPaper);
+                            widget.onKindChanged?.call(isPaper);
+                          },
+                        ),
+                        const SizedBox(width: 8),
 
-                  // Quiet Book / Paper mode toggle
-                  InkWell(
-                    borderRadius: BorderRadius.circular(6),
-                    onTap: () {
-                      final next = !_isPaperMode;
-                      setState(() => _isPaperMode = next);
-                      widget.onKindChanged?.call(next);
-                    },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 4,
-                      ),
-                      child: Text(
-                        _isPaperMode ? '论文' : '书籍',
-                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                              color: p.foreground,
-                              fontWeight: FontWeight.w500,
+                        // Paper tint swatch popover
+                        PopupMenuButton<PaperTintPreset>(
+                          tooltip: '纸面色调',
+                          color: p.cardStrong,
+                          elevation: 3,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10),
+                            side: BorderSide(color: p.border),
+                          ),
+                          initialValue: _paperPreset,
+                          onSelected: (preset) {
+                            MacMotion.hapticTick();
+                            setState(() => _paperPreset = preset);
+                            widget.onPaperPresetChanged(preset);
+                          },
+                          itemBuilder: (_) => PaperTintPreset.values
+                              .map(
+                                (preset) => PopupMenuItem<PaperTintPreset>(
+                                  value: preset,
+                                  height: 36,
+                                  child: Row(
+                                    children: [
+                                      Container(
+                                        width: 13,
+                                        height: 13,
+                                        decoration: BoxDecoration(
+                                          color: preset.paperColor,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(
+                                            color: p.cardBorder,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 10),
+                                      Text(
+                                        preset.label,
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodySmall
+                                            ?.copyWith(color: p.foreground),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 5,
                             ),
-                      ),
-                    ),
-                  ),
-
-                  // Paper Tint swatch popover
-                  PopupMenuButton<PaperTintPreset>(
-                    tooltip: '纸面色调',
-                    color: p.cardStrong,
-                    elevation: 2,
-                    initialValue: _paperPreset,
-                    onSelected: (preset) {
-                      setState(() => _paperPreset = preset);
-                      widget.onPaperPresetChanged(preset);
-                    },
-                    itemBuilder: (_) => PaperTintPreset.values
-                        .map(
-                          (preset) => PopupMenuItem<PaperTintPreset>(
-                            value: preset,
-                            height: 38,
                             child: Row(
                               children: [
                                 Container(
-                                  width: 14,
-                                  height: 14,
+                                  width: 13,
+                                  height: 13,
                                   decoration: BoxDecoration(
-                                    color: preset.paperColor,
+                                    color: _paperPreset.paperColor,
                                     shape: BoxShape.circle,
                                     border: Border.all(color: p.cardBorder),
                                   ),
                                 ),
-                                const SizedBox(width: 10),
+                                const SizedBox(width: 5),
                                 Text(
-                                  preset.label,
-                                  style: Theme.of(context).textTheme.bodySmall
-                                      ?.copyWith(color: p.foreground),
+                                  _paperPreset.label,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodySmall
+                                      ?.copyWith(
+                                        color: p.foreground,
+                                        fontSize: 12,
+                                      ),
                                 ),
                               ],
                             ),
                           ),
-                        )
-                        .toList(),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 5,
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 13,
-                            height: 13,
-                            decoration: BoxDecoration(
-                              color: _paperPreset.paperColor,
-                              shape: BoxShape.circle,
-                              border: Border.all(color: p.cardBorder),
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            _paperPreset.label,
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
-                                ?.copyWith(color: p.foreground),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-
-                  _BarIconButton(
-                    icon: Icons.vertical_split_outlined,
-                    tooltip: '同文档分屏',
-                    active: _splitView,
-                    onPressed: _toggleSplitView,
-                  ),
-                  _BarIconButton(
-                    icon: Icons.link_rounded,
-                    tooltip: '复制 Obsidian 回链',
-                    onPressed: _copyObsidianDeepLink,
-                  ),
-                  _BarIconButton(
-                    icon: Icons.fullscreen_rounded,
-                    tooltip: '专注隐藏顶栏',
-                    onPressed: () => setState(() => _zenMode = true),
-                  ),
-                  _BarIconButton(
-                    icon: widget.isDark
-                        ? Icons.wb_sunny_outlined
-                        : Icons.nights_stay_outlined,
-                    tooltip: widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
-                    onPressed: widget.onToggleDark,
-                  ),
-                ],
-              ),
-            ),
-
-          // Main reading body
-          Expanded(
-            child: Row(
-              children: [
-                if (_showOutline && !_zenMode)
-                  Container(
-                    width: 248,
-                    decoration: BoxDecoration(
-                      color: p.sidebar,
-                      border: Border(right: BorderSide(color: p.border)),
-                    ),
-                    child: _outline.isEmpty
-                        ? Center(
-                            child: Text(
-                              '无目录',
-                              style: Theme.of(context).textTheme.bodySmall,
-                            ),
-                          )
-                        : ListView(
-                            padding: const EdgeInsets.symmetric(vertical: 10),
-                            children: _outline
-                                .map((n) => _buildOutlineNode(n, 0))
-                                .toList(),
-                          ),
-                  ),
-                Expanded(
-                  child: Stack(
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: _buildPdfPane(
-                              _primaryController,
-                              isPrimary: true,
-                            ),
-                          ),
-                          if (_splitView) ...[
-                            Container(width: 1, color: p.border),
-                            Expanded(
-                              child: _buildPdfPane(
-                                _secondaryController,
-                                isPrimary: false,
-                              ),
-                            ),
-                          ],
-                        ],
-                      ),
-
-                      // Minimal Zen restore pill
-                      if (_zenMode)
-                        Positioned(
-                          top: 14,
-                          right: 16,
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(20),
-                            onTap: () => setState(() => _zenMode = false),
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 10,
-                                vertical: 6,
-                              ),
-                              decoration: BoxDecoration(
-                                color: p.card,
-                                borderRadius: BorderRadius.circular(20),
-                                border: Border.all(color: p.border),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.fullscreen_exit_rounded,
-                                    size: 15,
-                                    color: p.foreground,
-                                  ),
-                                  const SizedBox(width: 5),
-                                  Text(
-                                    '$_currentPage / $_totalPages',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelMedium,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
                         ),
 
-                      // Quiet Floating Pen Capsule (compact circular dot when idle)
-                      Positioned(
-                        right: 18,
-                        bottom: 18,
-                        child: Container(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: _inkMode ? 10 : 4,
-                            vertical: 4,
+                        MacIconButton(
+                          icon: Icons.search_rounded,
+                          tooltip: '全文搜索 (Ctrl+F)',
+                          active: _showSearch,
+                          onPressed: _showSearch ? _closeSearch : _openSearch,
+                        ),
+                        MacIconButton(
+                          icon: Icons.vertical_split_outlined,
+                          tooltip: '同文档分屏 (Ctrl+\\)',
+                          active: _splitView,
+                          onPressed: _toggleSplitView,
+                        ),
+                        MacIconButton(
+                          icon: Icons.link_rounded,
+                          tooltip: '复制 Obsidian 回链',
+                          onPressed: _copyObsidianDeepLink,
+                        ),
+                        MacIconButton(
+                          icon: Icons.keyboard_command_key_rounded,
+                          tooltip: '命令面板 / 跳页 (Ctrl+K)',
+                          onPressed: _openCommandPalette,
+                        ),
+                        MacIconButton(
+                          icon: Icons.fullscreen_rounded,
+                          tooltip: '专注模式',
+                          onPressed: () => setState(() => _zenMode = true),
+                        ),
+                        MacIconButton(
+                          icon: widget.isDark
+                              ? Icons.wb_sunny_outlined
+                              : Icons.nights_stay_outlined,
+                          tooltip: widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
+                          onPressed: widget.onToggleDark,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+
+              // Main reading body with smooth spring outline drawer
+              Expanded(
+                child: Row(
+                  children: [
+                    AnimatedContainer(
+                      duration: MacMotion.panel,
+                      curve: MacMotion.spring,
+                      width: (_showOutline && !_zenMode) ? 248 : 0,
+                      decoration: BoxDecoration(
+                        color: p.sidebar,
+                        border: Border(
+                          right: BorderSide(
+                            color: (_showOutline && !_zenMode)
+                                ? p.border
+                                : Colors.transparent,
                           ),
-                          decoration: BoxDecoration(
-                            color: p.card,
-                            borderRadius: BorderRadius.circular(24),
-                            border: Border.all(color: p.border),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              _BarIconButton(
-                                icon: _inkMode
-                                    ? Icons.close_rounded
-                                    : Icons.edit_outlined,
-                                tooltip: _inkMode ? '退出手写' : '手写批注',
-                                active: _inkMode,
-                                onPressed: () =>
-                                    setState(() => _inkMode = !_inkMode),
-                              ),
-                              if (_inkMode) ...[
-                                _BarIconButton(
-                                  icon: _isHighlighter
-                                      ? Icons.border_color_rounded
-                                      : Icons.create_rounded,
-                                  tooltip: _isHighlighter ? '荧光笔' : '钢笔',
-                                  active: true,
-                                  onPressed: () => setState(
-                                    () => _isHighlighter = !_isHighlighter,
-                                  ),
-                                ),
-                                _BarIconButton(
-                                  icon: Icons.pan_tool_alt_outlined,
-                                  tooltip: _palmRejection
-                                      ? '防误触开（仅手写笔可写，手指可滚动）'
-                                      : '防误触关（允许鼠标/触控直接书写）',
-                                  active: _palmRejection,
-                                  onPressed: () => setState(
-                                    () => _palmRejection = !_palmRejection,
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                for (final sem in RoseSemanticColor.values)
-                                  GestureDetector(
-                                    onTap: () =>
-                                        setState(() => _inkSemantic = sem),
-                                    child: Tooltip(
-                                      message: sem.label,
-                                      child: Container(
-                                        margin: const EdgeInsets.symmetric(
-                                          horizontal: 3.5,
-                                        ),
-                                        width: 16,
-                                        height: 16,
-                                        decoration: BoxDecoration(
-                                          color: sem.inkFor(brightness),
-                                          shape: BoxShape.circle,
-                                          border: Border.all(
-                                            color: _inkSemantic == sem
-                                                ? p.foreground
-                                                : Colors.transparent,
-                                            width: 1.8,
-                                          ),
-                                        ),
-                                      ),
+                        ),
+                      ),
+                      child: ClipRect(
+                        child: OverflowBox(
+                          alignment: Alignment.topLeft,
+                          minWidth: 248,
+                          maxWidth: 248,
+                          child: AnimatedOpacity(
+                            duration: MacMotion.standard,
+                            opacity: (_showOutline && !_zenMode) ? 1.0 : 0.0,
+                            child: _outline.isEmpty
+                                ? Center(
+                                    child: Text(
+                                      '无目录',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodySmall,
                                     ),
+                                  )
+                                : ListView(
+                                    padding: const EdgeInsets.symmetric(
+                                      vertical: 10,
+                                    ),
+                                    children: _outline
+                                        .map((n) => _buildOutlineNode(n, 0))
+                                        .toList(),
                                   ),
-                                const SizedBox(width: 4),
-                                _BarIconButton(
-                                  icon: Icons.undo_rounded,
-                                  tooltip: '撤销一笔',
-                                  onPressed: _undoPageStack.isEmpty
-                                      ? null
-                                      : _undoLastStroke,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: Stack(
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _buildPdfPane(
+                                  _primaryController,
+                                  isPrimary: true,
                                 ),
-                                _BarIconButton(
-                                  icon: Icons.delete_sweep_outlined,
-                                  tooltip: '清空当前页笔迹',
-                                  onPressed: hasCurrentPageInk
-                                      ? _clearCurrentPageStrokes
-                                      : null,
+                              ),
+                              if (_splitView) ...[
+                                Container(width: 1, color: p.border),
+                                Expanded(
+                                  child: _buildPdfPane(
+                                    _secondaryController,
+                                    isPrimary: false,
+                                  ),
                                 ),
                               ],
                             ],
                           ),
-                        ),
+
+                          // Frosted macOS floating in-PDF search bar (Ctrl+F)
+                          Positioned(
+                            top: 12,
+                            right: 16,
+                            child: IgnorePointer(
+                              ignoring: !_showSearch,
+                              child: AnimatedSlide(
+                                duration: MacMotion.standard,
+                                curve: MacMotion.spring,
+                                offset: _showSearch
+                                    ? Offset.zero
+                                    : const Offset(0, -0.35),
+                                child: AnimatedOpacity(
+                                  duration: MacMotion.micro,
+                                  opacity: _showSearch ? 1.0 : 0.0,
+                                  child: SizedBox(
+                                    width: 316,
+                                    child: MacFrostedSurface(
+                                      borderRadius: BorderRadius.circular(11),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 5,
+                                      ),
+                                      child: Row(
+                                        children: [
+                                          Icon(
+                                            Icons.search_rounded,
+                                            size: 16,
+                                            color: p.mutedForeground,
+                                          ),
+                                          const SizedBox(width: 7),
+                                          Expanded(
+                                            child: TextField(
+                                              controller: _searchController,
+                                              focusNode: _searchFocus,
+                                              onChanged: (q) {
+                                                if (q.trim().isEmpty) {
+                                                  _textSearcher
+                                                      .resetTextSearch();
+                                                } else {
+                                                  _textSearcher.startTextSearch(
+                                                    q,
+                                                    caseInsensitive: true,
+                                                  );
+                                                }
+                                              },
+                                              onSubmitted: (_) =>
+                                                  _stepSearchMatch(1),
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                    color: p.foreground,
+                                                  ),
+                                              decoration: InputDecoration(
+                                                isDense: true,
+                                                border: InputBorder.none,
+                                                hintText: '搜索正文...',
+                                                hintStyle: Theme.of(context)
+                                                    .textTheme
+                                                    .bodySmall,
+                                              ),
+                                            ),
+                                          ),
+                                          if (matchDisplay.isNotEmpty)
+                                            Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 5,
+                                              ),
+                                              child: Text(
+                                                matchDisplay,
+                                                style: Theme.of(context)
+                                                    .textTheme
+                                                    .labelMedium
+                                                    ?.copyWith(
+                                                      fontSize: 11,
+                                                      color: p.mutedForeground,
+                                                    ),
+                                              ),
+                                            ),
+                                          MacIconButton(
+                                            icon: Icons
+                                                .keyboard_arrow_up_rounded,
+                                            tooltip: '上一个匹配',
+                                            size: 26,
+                                            iconSize: 16,
+                                            onPressed: matchCount > 0
+                                                ? () => _stepSearchMatch(-1)
+                                                : null,
+                                          ),
+                                          MacIconButton(
+                                            icon: Icons
+                                                .keyboard_arrow_down_rounded,
+                                            tooltip: '下一个匹配',
+                                            size: 26,
+                                            iconSize: 16,
+                                            onPressed: matchCount > 0
+                                                ? () => _stepSearchMatch(1)
+                                                : null,
+                                          ),
+                                          MacIconButton(
+                                            icon: Icons.close_rounded,
+                                            tooltip: '关闭搜索 (Esc)',
+                                            size: 26,
+                                            iconSize: 15,
+                                            onPressed: _closeSearch,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          // Zen mode frosted restore pill
+                          Positioned(
+                            top: 14,
+                            right: 16,
+                            child: IgnorePointer(
+                              ignoring: !_zenMode || _showSearch,
+                              child: AnimatedOpacity(
+                                duration: MacMotion.standard,
+                                opacity: (_zenMode && !_showSearch) ? 1.0 : 0.0,
+                                child: GestureDetector(
+                                  onTap: () {
+                                    MacMotion.hapticTick();
+                                    setState(() => _zenMode = false);
+                                  },
+                                  child: MacFrostedSurface(
+                                    borderRadius: BorderRadius.circular(20),
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 11,
+                                      vertical: 6,
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          Icons.fullscreen_exit_rounded,
+                                          size: 15,
+                                          color: p.foreground,
+                                        ),
+                                        const SizedBox(width: 6),
+                                        Text(
+                                          '$_currentPage / $_totalPages',
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium,
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
+                          // Morphing frosted floating pen capsule (macOS HUD + OPPO Pad 5)
+                          Positioned(
+                            right: 18,
+                            bottom: 18,
+                            child: MacFrostedSurface(
+                              borderRadius: BorderRadius.circular(24),
+                              padding: EdgeInsets.symmetric(
+                                horizontal: _inkMode ? 9 : 4,
+                                vertical: 4,
+                              ),
+                              child: AnimatedSize(
+                                duration: MacMotion.standard,
+                                curve: MacMotion.spring,
+                                alignment: Alignment.centerRight,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    MacIconButton(
+                                      icon: _inkMode
+                                          ? Icons.close_rounded
+                                          : Icons.edit_outlined,
+                                      tooltip: _inkMode ? '退出手写 (Esc)' : '手写批注',
+                                      active: _inkMode,
+                                      size: 32,
+                                      onPressed: () =>
+                                          setState(() => _inkMode = !_inkMode),
+                                    ),
+                                    if (_inkMode) ...[
+                                      const SizedBox(width: 2),
+                                      MacIconButton(
+                                        icon: _isHighlighter
+                                            ? Icons.border_color_rounded
+                                            : Icons.create_rounded,
+                                        tooltip: _isHighlighter ? '荧光笔' : '钢笔',
+                                        active: true,
+                                        size: 30,
+                                        onPressed: () => setState(
+                                          () =>
+                                              _isHighlighter = !_isHighlighter,
+                                        ),
+                                      ),
+                                      MacIconButton(
+                                        icon: Icons.pan_tool_alt_outlined,
+                                        tooltip: _palmRejection
+                                            ? '防误触开（仅手写笔书写，手指滚动）'
+                                            : '防误触关（鼠标/触控可直接书写）',
+                                        active: _palmRejection,
+                                        size: 30,
+                                        onPressed: () => setState(
+                                          () =>
+                                              _palmRejection = !_palmRejection,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 5),
+                                      for (final sem
+                                          in RoseSemanticColor.values)
+                                        GestureDetector(
+                                          onTap: () {
+                                            MacMotion.hapticTick();
+                                            setState(() => _inkSemantic = sem);
+                                          },
+                                          child: Tooltip(
+                                            message: sem.label,
+                                            child: AnimatedContainer(
+                                              duration: MacMotion.micro,
+                                              curve: MacMotion.spring,
+                                              margin:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 3.5,
+                                              ),
+                                              width:
+                                                  _inkSemantic == sem ? 19 : 16,
+                                              height:
+                                                  _inkSemantic == sem ? 19 : 16,
+                                              decoration: BoxDecoration(
+                                                color: sem.inkFor(brightness),
+                                                shape: BoxShape.circle,
+                                                border: Border.all(
+                                                  color: _inkSemantic == sem
+                                                      ? p.foreground
+                                                      : Colors.transparent,
+                                                  width: 1.8,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      const SizedBox(width: 5),
+                                      MacIconButton(
+                                        icon: Icons.undo_rounded,
+                                        tooltip: '撤销一笔',
+                                        size: 30,
+                                        onPressed: _undoPageStack.isEmpty
+                                            ? null
+                                            : _undoLastStroke,
+                                      ),
+                                      MacIconButton(
+                                        icon: Icons.delete_sweep_outlined,
+                                        tooltip: '清空当前页笔迹',
+                                        size: 30,
+                                        onPressed: hasCurrentPageInk
+                                            ? _clearCurrentPageStrokes
+                                            : null,
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _BarIconButton extends StatelessWidget {
-  const _BarIconButton({
-    required this.icon,
-    required this.tooltip,
-    required this.onPressed,
-    this.active = false,
-  });
-
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback? onPressed;
-  final bool active;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = context.rose;
-    final enabled = onPressed != null;
-    return Tooltip(
-      message: tooltip,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(7),
-        onTap: onPressed,
-        child: Container(
-          width: 30,
-          height: 30,
-          decoration: BoxDecoration(
-            color: active
-                ? p.primary.withValues(alpha: p.isDark ? 0.18 : 0.12)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(7),
-          ),
-          child: Icon(
-            icon,
-            size: 17,
-            color: !enabled
-                ? p.mutedForeground.withValues(alpha: 0.35)
-                : (active ? p.primary : p.mutedForeground),
+              ),
+            ],
           ),
         ),
       ),
