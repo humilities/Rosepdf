@@ -274,9 +274,15 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
 
     // macOS Sequoia / Prism Glass framing: outer shell on calm L0 sidebar surface,
     // main library inside an inset floating rounded L1 sheet!
+    final mediaPadding = MediaQuery.paddingOf(context);
     return Scaffold(
       backgroundColor: p.sidebar,
-      body: Row(
+      body: Padding(
+        padding: EdgeInsets.only(
+          top: mediaPadding.top,
+          bottom: mediaPadding.bottom,
+        ),
+        child: Row(
         children: [
           // Smooth animated macOS sidebar (no hard border line — sheet creates separation)
           AnimatedContainer(
@@ -520,6 +526,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
             ),
           ),
         ],
+      ),
       ),
     );
   }

@@ -7,6 +7,7 @@ import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/platform_profile.dart';
 import '../../core/rust_bridge.dart';
+import '../../core/window_chrome.dart';
 import '../../theme/paper_presets.dart';
 import '../../theme/prussian_blossom_theme.dart';
 import '../../widgets/mac_motion.dart';
@@ -138,11 +139,17 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
   @override
   void dispose() {
+    WindowChrome.setImmersiveMode(false);
     _textSearcher.removeListener(_onSearchUpdated);
     _textSearcher.dispose();
     _searchController.dispose();
     _searchFocus.dispose();
     super.dispose();
+  }
+
+  void _setZenMode(bool enabled) {
+    setState(() => _zenMode = enabled);
+    WindowChrome.setImmersiveMode(enabled);
   }
 
   void _onSearchUpdated() {
@@ -522,6 +529,17 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           onExecute: _exportObsidianFile,
         ),
         PaletteAction(
+          icon: _isPaperMode
+              ? Icons.menu_book_outlined
+              : Icons.article_outlined,
+          title: _isPaperMode ? '归类为书籍模式' : '归类为论文模式',
+          keywords: 'book paper mode 书籍 论文 模式',
+          onExecute: () {
+            setState(() => _isPaperMode = !_isPaperMode);
+            _notifyDocState();
+          },
+        ),
+        PaletteAction(
           icon: Icons.vertical_split_outlined,
           title: _splitView ? '关闭同文档分屏' : '开启同文档分屏对照',
           shortcut: 'Ctrl+\\',
@@ -585,7 +603,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           icon: Icons.fullscreen_rounded,
           title: _zenMode ? '退出专注模式' : '进入专注模式（隐藏顶栏）',
           keywords: 'zen focus fullscreen 专注 全屏',
-          onExecute: () => setState(() => _zenMode = !_zenMode),
+          onExecute: () => _setZenMode(!_zenMode),
         ),
         PaletteAction(
           icon: Icons.link_rounded,
@@ -825,6 +843,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   Widget build(BuildContext context) {
     final p = context.rose;
     final brightness = Theme.of(context).brightness;
+    final mediaPadding = MediaQuery.paddingOf(context);
+    final topInset = mediaPadding.top;
+    final bottomInset = mediaPadding.bottom;
+    final isCompactBar =
+        _profile.isTouchTablet && MediaQuery.sizeOf(context).width < 880;
     final hasCurrentPageInk =
         (_strokesByPage[_currentPage]?.isNotEmpty ?? false);
 
@@ -861,7 +884,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           } else if (_showSearch) {
             _closeSearch();
           } else if (_zenMode) {
-            setState(() => _zenMode = false);
+            _setZenMode(false);
           } else if (_inkMode) {
             setState(() => _inkMode = false);
           }
@@ -873,11 +896,12 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           backgroundColor: p.background,
           body: Column(
             children: [
-              // Clean uncluttered macOS header (44px Desktop / 52px Tablet)
+              // Edge-to-edge aware header: extends sidebar fill seamlessly under
+              // Android status bar while placing all interactive controls cleanly below it.
               AnimatedContainer(
                 duration: MacMotion.panel,
                 curve: MacMotion.spring,
-                height: _zenMode ? 0 : _profile.headerHeight,
+                height: _zenMode ? 0 : (_profile.headerHeight + topInset),
                 clipBehavior: Clip.hardEdge,
                 decoration: BoxDecoration(
                   color: p.sidebar,
@@ -891,7 +915,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                   duration: MacMotion.micro,
                   opacity: _zenMode ? 0.0 : 1.0,
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    padding: EdgeInsets.fromLTRB(10, topInset, 10, 0),
                     child: Row(
                       children: [
                         MacIconButton(
@@ -942,17 +966,19 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ),
 
-                        // Book / Paper sliding toggle
-                        MacSlidingToggle(
-                          leftLabel: '书籍',
-                          rightLabel: '论文',
-                          isRightSelected: _isPaperMode,
-                          onChanged: (isPaper) {
-                            setState(() => _isPaperMode = isPaper);
-                            _notifyDocState();
-                          },
-                        ),
-                        const SizedBox(width: 6),
+                        // Book / Paper sliding toggle (shown directly on wide screens)
+                        if (!isCompactBar) ...[
+                          MacSlidingToggle(
+                            leftLabel: '书籍',
+                            rightLabel: '论文',
+                            isRightSelected: _isPaperMode,
+                            onChanged: (isPaper) {
+                              setState(() => _isPaperMode = isPaper);
+                              _notifyDocState();
+                            },
+                          ),
+                          const SizedBox(width: 6),
+                        ],
 
                         // Paper tint swatch
                         PopupMenuButton<PaperTintPreset>(
@@ -1008,60 +1034,63 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             child: Row(
                               children: [
                                 Container(
-                                  width: 13,
-                                  height: 13,
+                                  width: isCompactBar ? 16 : 13,
+                                  height: isCompactBar ? 16 : 13,
                                   decoration: BoxDecoration(
                                     color: _paperPreset.paperColor,
                                     shape: BoxShape.circle,
                                     border: Border.all(color: p.cardBorder),
                                   ),
                                 ),
-                                const SizedBox(width: 5),
-                                Text(
-                                  _paperPreset.label,
-                                  style: Theme.of(context)
-                                      .textTheme
-                                      .bodySmall
-                                      ?.copyWith(
-                                        color: p.foreground,
-                                        fontSize: 12,
-                                      ),
-                                ),
+                                if (!isCompactBar) ...[
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    _paperPreset.label,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(
+                                          color: p.foreground,
+                                          fontSize: 12,
+                                        ),
+                                  ),
+                                ],
                               ],
                             ),
                           ),
                         ),
 
-                        Container(
-                          width: 1,
-                          height: 15,
-                          margin: const EdgeInsets.symmetric(horizontal: 5),
-                          color: p.border,
-                        ),
-
-                        MacIconButton(
-                          icon: Icons.fit_screen_outlined,
-                          tooltip: _profile.tooltip('适应宽度', 'Ctrl+0'),
-                          size: _profile.iconButtonSize,
-                          onPressed: () {
-                            _fitWidth(_primaryController);
-                            if (_splitView) _fitWidth(_secondaryController);
-                          },
-                        ),
-                        MacIconButton(
-                          icon: Icons.auto_stories_outlined,
-                          tooltip: _twoPageSpread ? '切回单栏滚动' : '双页并排',
-                          active: _twoPageSpread,
-                          size: _profile.iconButtonSize,
-                          onPressed: _toggleTwoPageSpread,
-                        ),
-                        MacIconButton(
-                          icon: Icons.vertical_split_outlined,
-                          tooltip: _profile.tooltip('同文档分屏', 'Ctrl+\\'),
-                          active: _splitView,
-                          size: _profile.iconButtonSize,
-                          onPressed: _toggleSplitView,
-                        ),
+                        if (!isCompactBar) ...[
+                          Container(
+                            width: 1,
+                            height: 15,
+                            margin: const EdgeInsets.symmetric(horizontal: 5),
+                            color: p.border,
+                          ),
+                          MacIconButton(
+                            icon: Icons.fit_screen_outlined,
+                            tooltip: _profile.tooltip('适应宽度', 'Ctrl+0'),
+                            size: _profile.iconButtonSize,
+                            onPressed: () {
+                              _fitWidth(_primaryController);
+                              if (_splitView) _fitWidth(_secondaryController);
+                            },
+                          ),
+                          MacIconButton(
+                            icon: Icons.auto_stories_outlined,
+                            tooltip: _twoPageSpread ? '切回单栏滚动' : '双页并排',
+                            active: _twoPageSpread,
+                            size: _profile.iconButtonSize,
+                            onPressed: _toggleTwoPageSpread,
+                          ),
+                          MacIconButton(
+                            icon: Icons.vertical_split_outlined,
+                            tooltip: _profile.tooltip('同文档分屏', 'Ctrl+\\'),
+                            active: _splitView,
+                            size: _profile.iconButtonSize,
+                            onPressed: _toggleSplitView,
+                          ),
+                        ],
                         MacIconButton(
                           icon: Icons.search_rounded,
                           tooltip: _profile.tooltip('全文搜索', 'Ctrl+F'),
@@ -1077,25 +1106,31 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           onPressed: _toggleNotes,
                         ),
                         MacIconButton(
-                          icon: Icons.keyboard_command_key_rounded,
-                          tooltip: _profile.tooltip('命令面板 / 跳页', 'Ctrl+K'),
+                          icon: isCompactBar
+                              ? Icons.more_horiz_rounded
+                              : Icons.keyboard_command_key_rounded,
+                          tooltip: isCompactBar
+                              ? '更多（分屏 / 双页 / 跳页 / 导出）'
+                              : _profile.tooltip('命令面板 / 跳页', 'Ctrl+K'),
                           size: _profile.iconButtonSize,
                           onPressed: _openCommandPalette,
                         ),
-                        MacIconButton(
-                          icon: Icons.fullscreen_rounded,
-                          tooltip: '专注模式',
-                          size: _profile.iconButtonSize,
-                          onPressed: () => setState(() => _zenMode = true),
-                        ),
-                        MacIconButton(
-                          icon: widget.isDark
-                              ? Icons.wb_sunny_outlined
-                              : Icons.nights_stay_outlined,
-                          tooltip: widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
-                          size: _profile.iconButtonSize,
-                          onPressed: widget.onToggleDark,
-                        ),
+                        if (!isCompactBar) ...[
+                          MacIconButton(
+                            icon: Icons.fullscreen_rounded,
+                            tooltip: '专注模式',
+                            size: _profile.iconButtonSize,
+                            onPressed: () => _setZenMode(true),
+                          ),
+                          MacIconButton(
+                            icon: widget.isDark
+                                ? Icons.wb_sunny_outlined
+                                : Icons.nights_stay_outlined,
+                            tooltip: widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
+                            size: _profile.iconButtonSize,
+                            onPressed: widget.onToggleDark,
+                          ),
+                        ],
                       ],
                     ),
                   ),
@@ -1222,7 +1257,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
                           // Frosted macOS In-PDF Search Bar (Ctrl+F)
                           Positioned(
-                            top: 12,
+                            top: 12 + (_zenMode ? topInset : 0),
                             right: 16,
                             child: IgnorePointer(
                               ignoring: !_showSearch,
@@ -1341,7 +1376,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           if (_previewDest != null && _loadedDocument != null)
                             Positioned(
                               left: 18,
-                              bottom: 18,
+                              bottom: 18 + bottomInset,
                               child: SizedBox(
                                 width: 320,
                                 height: 390,
@@ -1428,7 +1463,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           Positioned(
                             left: 0,
                             right: 0,
-                            bottom: 20,
+                            bottom: 20 + bottomInset,
                             child: IgnorePointer(
                               ignoring: !_hasSelectedText || _inkMode,
                               child: Center(
@@ -1524,7 +1559,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
                           // Zen mode frosted restore pill
                           Positioned(
-                            top: 14,
+                            top: 14 + topInset,
                             right: 16,
                             child: IgnorePointer(
                               ignoring: !_zenMode || _showSearch,
@@ -1534,7 +1569,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                 child: GestureDetector(
                                   onTap: () {
                                     MacMotion.hapticTick();
-                                    setState(() => _zenMode = false);
+                                    _setZenMode(false);
                                   },
                                   child: MacFrostedSurface(
                                     borderRadius: BorderRadius.circular(20),
@@ -1568,7 +1603,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           // Morphing frosted floating pen capsule
                           Positioned(
                             right: 18,
-                            bottom: 18,
+                            bottom: 18 + bottomInset,
                             child: MacFrostedSurface(
                               borderRadius: BorderRadius.circular(24),
                               padding: EdgeInsets.symmetric(
