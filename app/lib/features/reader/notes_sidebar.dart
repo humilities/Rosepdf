@@ -1,14 +1,17 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../theme/prussian_blossom_theme.dart';
 import '../../widgets/mac_motion.dart';
 import 'annotation_model.dart';
 
-/// Collapsible right-hand macOS Notes & Highlights drawer with Obsidian export.
+/// Collapsible right-hand macOS Notes, Highlights & Formula Clips drawer.
 class ReaderNotesSidebar extends StatelessWidget {
   const ReaderNotesSidebar({
     super.key,
     required this.annotations,
+    this.clipsBaseDir,
     required this.onJumpToPage,
     required this.onEditComment,
     required this.onDeleteAnnotation,
@@ -17,11 +20,19 @@ class ReaderNotesSidebar extends StatelessWidget {
   });
 
   final List<RoseAnnotation> annotations;
+  final String? clipsBaseDir;
   final ValueChanged<int> onJumpToPage;
   final ValueChanged<RoseAnnotation> onEditComment;
   final ValueChanged<RoseAnnotation> onDeleteAnnotation;
   final VoidCallback onCopyObsidianMarkdown;
   final VoidCallback onExportObsidianFile;
+
+  File? _resolveClipFile(String? relPath) {
+    if (relPath == null || relPath.isEmpty || clipsBaseDir == null) return null;
+    final normalized = relPath.replaceAll('/', Platform.pathSeparator);
+    final file = File('$clipsBaseDir${Platform.pathSeparator}$normalized');
+    return file.existsSync() ? file : null;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -63,7 +74,7 @@ class ReaderNotesSidebar extends StatelessWidget {
               ),
               MacIconButton(
                 icon: Icons.save_alt_rounded,
-                tooltip: '增量写入 Obsidian .md 笔记',
+                tooltip: '导出 Obsidian .md 笔记',
                 size: 26,
                 iconSize: 15,
                 onPressed: onExportObsidianFile,
@@ -87,14 +98,14 @@ class ReaderNotesSidebar extends StatelessWidget {
                         ),
                         const SizedBox(height: 10),
                         Text(
-                          '划选正文即可高亮摘录',
+                          '划选文字或框选公式即可摘录',
                           style: textTheme.bodySmall?.copyWith(
                             color: p.foreground,
                           ),
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          '支持 5 色语义标签与 Obsidian 双向回链导出',
+                          '支持 5 色语义标签、公式截图与 Obsidian 回链导出',
                           textAlign: TextAlign.center,
                           style: textTheme.bodySmall?.copyWith(fontSize: 11.5),
                         ),
@@ -109,6 +120,9 @@ class ReaderNotesSidebar extends StatelessWidget {
                   itemBuilder: (_, idx) {
                     final annot = annotations[idx];
                     final accent = annot.color.inkFor(brightness);
+                    final clipFile = _resolveClipFile(annot.imageRelPath);
+                    final isClip = annot.kind == RoseAnnotationKind.areaClip;
+
                     return InkWell(
                       borderRadius: BorderRadius.circular(9),
                       onTap: () {
@@ -142,8 +156,16 @@ class ReaderNotesSidebar extends StatelessWidget {
                                   children: [
                                     Row(
                                       children: [
+                                        if (isClip) ...[
+                                          Icon(
+                                            Icons.crop_free_rounded,
+                                            size: 12,
+                                            color: accent,
+                                          ),
+                                          const SizedBox(width: 4),
+                                        ],
                                         Text(
-                                          annot.color.label,
+                                          isClip ? '公式/图表' : annot.color.label,
                                           style: textTheme.bodySmall?.copyWith(
                                             fontSize: 11,
                                             fontWeight: FontWeight.w600,
@@ -178,6 +200,23 @@ class ReaderNotesSidebar extends StatelessWidget {
                                         ),
                                       ],
                                     ),
+                                    if (clipFile != null) ...[
+                                      const SizedBox(height: 6),
+                                      ClipRRect(
+                                        borderRadius: BorderRadius.circular(6),
+                                        child: Container(
+                                          color: const Color(0xFFFAF8F3),
+                                          constraints: const BoxConstraints(
+                                            maxHeight: 150,
+                                          ),
+                                          width: double.infinity,
+                                          child: Image.file(
+                                            clipFile,
+                                            fit: BoxFit.contain,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
                                     if (annot.quotedText != null &&
                                         annot.quotedText!.isNotEmpty) ...[
                                       const SizedBox(height: 4),

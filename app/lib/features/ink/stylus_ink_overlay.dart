@@ -1,7 +1,11 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
+
+enum RoseInkTool { pen, highlighter, eraser }
 
 /// A single ink sample stored in normalized PDF page coordinates `[0.0, 1.0]`.
 class NormalizedInkPoint {
@@ -90,7 +94,44 @@ class NormalizedInkStroke {
   }
 }
 
-/// Per-page vector ink layer mounted inside `pdfrx`'s `pageOverlaysBuilder`.
+/// Fast segment-to-point distance test in normalized `[0, 1]` page space.
+bool strokeHitByEraser(
+  NormalizedInkStroke stroke,
+  Offset normalizedPos,
+  double normalizedRadius,
+) {
+  if (stroke.points.isEmpty) return false;
+  final r2 = normalizedRadius * normalizedRadius;
+
+  if (stroke.points.length == 1) {
+    final p = stroke.points.first;
+    final dx = normalizedPos.dx - p.nx;
+    final dy = normalizedPos.dy - p.ny;
+    return dx * dx + dy * dy <= r2;
+  }
+
+  for (var i = 1; i < stroke.points.length; i++) {
+    final a = stroke.points[i - 1];
+    final b = stroke.points[i];
+    final abx = b.nx - a.nx;
+    final aby = b.ny - a.ny;
+    final len2 = abx * abx + aby * aby;
+    final double t = len2 < 1e-10
+        ? 0.0
+        : (((normalizedPos.dx - a.nx) * abx + (normalizedPos.dy - a.ny) * aby) /
+                len2)
+            .clamp(0.0, 1.0);
+    final cx = a.nx + t * abx;
+    final cy = a.ny + t * aby;
+    final dx = normalizedPos.dx - cx;
+    final dy = normalizedPos.dy - cy;
+    if (dx * dx + dy * dy <= r2) return true;
+  }
+  return false;
+}
+
+/// Per-page vector ink & stroke-eraser layer mounted inside `pdfrx`'s `pageOverlaysBuilder`
+/// or inside the per-page margin scratchpad.
 class PageInkOverlay extends StatefulWidget {
   const PageInkOverlay({
     super.key,
@@ -98,22 +139,24 @@ class PageInkOverlay extends StatefulWidget {
     required this.pageSize,
     required this.inkEnabled,
     required this.stylusOnlyPalmRejection,
+    required this.tool,
     required this.strokeColor,
     required this.normalizedBaseWidth,
-    required this.isHighlighter,
     required this.strokes,
     required this.onStrokeCommitted,
+    required this.onStrokeErased,
   });
 
   final int pageNumber;
   final Size pageSize;
   final bool inkEnabled;
   final bool stylusOnlyPalmRejection;
+  final RoseInkTool tool;
   final Color strokeColor;
   final double normalizedBaseWidth;
-  final bool isHighlighter;
   final List<NormalizedInkStroke> strokes;
   final ValueChanged<NormalizedInkStroke> onStrokeCommitted;
+  final ValueChanged<NormalizedInkStroke> onStrokeErased;
 
   @override
   State<PageInkOverlay> createState() => _PageInkOverlayState();
@@ -122,6 +165,8 @@ class PageInkOverlay extends StatefulWidget {
 class _PageInkOverlayState extends State<PageInkOverlay> {
   NormalizedInkStroke? _activeStroke;
   int? _activePointerId;
+  bool _erasingActive = false;
+  Offset? _eraserVisualPos;
   int _strokeStartMs = 0;
   static int _idCounter = 0;
 
@@ -132,8 +177,16 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
           event.kind == PointerDeviceKind.invertedStylus;
     }
     return event.kind == PointerDeviceKind.stylus ||
+        event.kind == PointerDeviceKind.invertedStylus ||
         event.kind == PointerDeviceKind.mouse ||
         event.kind == PointerDeviceKind.touch;
+  }
+
+  bool _isEraserPointer(PointerEvent event) {
+    if (widget.tool == RoseInkTool.eraser) return true;
+    if (event.kind == PointerDeviceKind.invertedStylus) return true;
+    if ((event.buttons & kSecondaryStylusButton) != 0) return true;
+    return false;
   }
 
   double _normalizedPressure(PointerEvent event) {
@@ -154,9 +207,37 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
     );
   }
 
+  void _eraseAt(Offset localPosition) {
+    final w = widget.pageSize.width <= 0 ? 1.0 : widget.pageSize.width;
+    final h = widget.pageSize.height <= 0 ? 1.0 : widget.pageSize.height;
+    final normPos = Offset(
+      (localPosition.dx / w).clamp(0.0, 1.0),
+      (localPosition.dy / h).clamp(0.0, 1.0),
+    );
+    const radius = 0.022;
+    final hits = <NormalizedInkStroke>[];
+    for (final s in widget.strokes) {
+      if (strokeHitByEraser(s, normPos, radius)) {
+        hits.add(s);
+      }
+    }
+    for (final hit in hits) {
+      widget.onStrokeErased(hit);
+    }
+  }
+
   void _onPointerDown(PointerDownEvent event) {
     if (!_acceptsPointer(event) || _activePointerId != null) return;
     _activePointerId = event.pointer;
+
+    if (_isEraserPointer(event)) {
+      _erasingActive = true;
+      setState(() => _eraserVisualPos = event.localPosition);
+      _eraseAt(event.localPosition);
+      return;
+    }
+
+    _erasingActive = false;
     final now = DateTime.now().millisecondsSinceEpoch;
     _strokeStartMs = now;
     _idCounter += 1;
@@ -166,7 +247,7 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
         pageNumber: widget.pageNumber,
         color: widget.strokeColor,
         normalizedWidth: widget.normalizedBaseWidth,
-        isHighlighter: widget.isHighlighter,
+        isHighlighter: widget.tool == RoseInkTool.highlighter,
         updatedAtMs: now,
         points: [_toNormalized(event, 0)],
       );
@@ -174,7 +255,13 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (event.pointer != _activePointerId || _activeStroke == null) return;
+    if (event.pointer != _activePointerId) return;
+    if (_erasingActive) {
+      setState(() => _eraserVisualPos = event.localPosition);
+      _eraseAt(event.localPosition);
+      return;
+    }
+    if (_activeStroke == null) return;
     final dt = DateTime.now().millisecondsSinceEpoch - _strokeStartMs;
     setState(() {
       _activeStroke!.points.add(_toNormalized(event, dt < 0 ? 0 : dt));
@@ -182,13 +269,18 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
   }
 
   void _onPointerEnd(PointerEvent event) {
-    if (event.pointer != _activePointerId || _activeStroke == null) return;
-    final committed = _activeStroke!;
+    if (event.pointer != _activePointerId) return;
     _activePointerId = null;
-    setState(() {
-      _activeStroke = null;
-    });
-    if (committed.points.isNotEmpty) {
+
+    if (_erasingActive) {
+      _erasingActive = false;
+      setState(() => _eraserVisualPos = null);
+      return;
+    }
+
+    final committed = _activeStroke;
+    setState(() => _activeStroke = null);
+    if (committed != null && committed.points.isNotEmpty) {
       widget.onStrokeCommitted(committed);
     }
   }
@@ -201,6 +293,8 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
         painter: _PageVectorInkPainter(
           strokes: widget.strokes,
           activeStroke: _activeStroke,
+          eraserPos: _eraserVisualPos,
+          eraserRadiusPx: math.max(12.0, widget.pageSize.width * 0.022),
         ),
       ),
     );
@@ -226,10 +320,14 @@ class _PageVectorInkPainter extends CustomPainter {
   const _PageVectorInkPainter({
     required this.strokes,
     required this.activeStroke,
+    required this.eraserPos,
+    required this.eraserRadiusPx,
   });
 
   final List<NormalizedInkStroke> strokes;
   final NormalizedInkStroke? activeStroke;
+  final Offset? eraserPos;
+  final double eraserRadiusPx;
 
   void _drawStroke(Canvas canvas, Size size, NormalizedInkStroke stroke) {
     if (stroke.points.isEmpty || size.width <= 0 || size.height <= 0) return;
@@ -271,13 +369,26 @@ class _PageVectorInkPainter extends CustomPainter {
       return;
     }
 
+    // Smooth quadratic midpoint Bezier fountain pen with pressure-modulated stroke widths.
+    Offset prevMid = stroke.points.first.toPageOffset(size);
     for (var i = 1; i < stroke.points.length; i++) {
       final p0 = stroke.points[i - 1];
       final p1 = stroke.points[i];
+      final o0 = p0.toPageOffset(size);
+      final o1 = p1.toPageOffset(size);
+      final mid = Offset((o0.dx + o1.dx) * 0.5, (o0.dy + o1.dy) * 0.5);
       final avgPressure = (p0.pressure + p1.pressure) * 0.5;
-      paint.strokeWidth = basePx * (0.45 + avgPressure * 0.95);
-      canvas.drawLine(p0.toPageOffset(size), p1.toPageOffset(size), paint);
+      paint.strokeWidth = basePx * (0.42 + avgPressure * 0.98);
+      final seg = Path()
+        ..moveTo(prevMid.dx, prevMid.dy)
+        ..quadraticBezierTo(o0.dx, o0.dy, mid.dx, mid.dy);
+      canvas.drawPath(seg, paint);
+      prevMid = mid;
     }
+    final tail = stroke.points.last;
+    final tailOffset = tail.toPageOffset(size);
+    paint.strokeWidth = basePx * (0.42 + tail.pressure * 0.98);
+    canvas.drawLine(prevMid, tailOffset, paint);
   }
 
   @override
@@ -288,6 +399,17 @@ class _PageVectorInkPainter extends CustomPainter {
     }
     if (activeStroke != null) {
       _drawStroke(canvas, size, activeStroke!);
+    }
+    if (eraserPos != null) {
+      final halo = Paint()
+        ..color = const Color(0x287EC4E2)
+        ..style = PaintingStyle.fill;
+      final rim = Paint()
+        ..color = const Color(0xBB7EC4E2)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4;
+      canvas.drawCircle(eraserPos!, eraserRadiusPx, halo);
+      canvas.drawCircle(eraserPos!, eraserRadiusPx, rim);
     }
   }
 

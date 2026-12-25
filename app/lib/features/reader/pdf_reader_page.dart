@@ -1,8 +1,11 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/platform_profile.dart';
@@ -14,15 +17,17 @@ import '../../widgets/mac_motion.dart';
 import '../ink/stylus_ink_overlay.dart';
 import '../library/library_home_page.dart';
 import 'annotation_model.dart';
+import 'area_clip_overlay.dart';
 import 'command_palette.dart';
+import 'margin_scratchpad.dart';
 import 'notes_sidebar.dart';
 import 'paper_tint_filter.dart';
 
 /// macOS-tactile & OPPO Pad 5 120Hz PDFium Reading Sanctuary.
 ///
 /// Features HiDPI Retina rendering, symmetric 2-up spread, draggable split view,
-/// semantic text highlights + Notes drawer, Obsidian lossless Markdown export,
-/// in-place reference/link preview, `Ctrl+F` search, `Ctrl+K` palette, and ink.
+/// semantic highlights + 3x formula area clipping + Notes drawer, Obsidian export,
+/// in-place link preview, vector stroke eraser, and per-page dot-grid margin scratchpad.
 class PdfReaderPage extends StatefulWidget {
   const PdfReaderPage({
     super.key,
@@ -64,27 +69,33 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   bool _spreadCoverPage = false;
   bool _showOutline = false;
   bool _showNotes = false;
+  bool _showMarginPad = false;
   bool _splitView = false;
   double _splitRatio = 0.5;
   bool _isDraggingSplit = false;
   bool _zenMode = false;
   bool _showSearch = false;
+  bool _clipMode = false;
 
   // Ink tool state
   bool _inkMode = false;
-  bool _isHighlighter = false;
+  RoseInkTool _inkTool = RoseInkTool.pen;
+  int _penWidthIdx = 1; // 0: fine, 1: regular, 2: bold
+  static const List<double> _penWidths = [0.0020, 0.0034, 0.0056];
   late bool _palmRejection;
   RoseSemanticColor _inkSemantic = RoseSemanticColor.ceruleanBlue;
 
-  /// Strokes stored per PDF page number in normalized `[0, 1]` coordinates.
+  /// Strokes stored per PDF page number (or `kMarginScratchpadPageOffset + page`).
   final Map<int, List<NormalizedInkStroke>> _strokesByPage = {};
   final List<int> _undoPageStack = [];
 
-  /// Text highlight annotations persisted in Rust SQLite.
+  /// Text highlights & area clips persisted in Rust SQLite.
   final List<RoseAnnotation> _annotations = [];
   PdfTextSelection? _activeSelection;
   bool _hasSelectedText = false;
   static int _annotCounter = 0;
+
+  String? _clipsBaseDir;
 
   /// In-place floating preview for internal PDF links (`[12]`, `Fig. 3`, etc.).
   PdfDocument? _loadedDocument;
@@ -106,6 +117,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     _textSearcher = PdfTextSearcher(_primaryController)
       ..addListener(_onSearchUpdated);
     _loadPersistedData();
+    _resolveClipsDir();
+  }
+
+  Future<void> _resolveClipsDir() async {
+    try {
+      final dir = await getApplicationSupportDirectory();
+      if (mounted) {
+        setState(() => _clipsBaseDir = dir.path);
+      }
+    } catch (_) {}
   }
 
   void _loadPersistedData() {
@@ -190,7 +211,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
   void _scheduleRefit() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      Future.delayed(const Duration(milliseconds: 120), () {
+      Future.delayed(const Duration(milliseconds: 140), () {
         if (!mounted) return;
         _fitWidth(_primaryController);
         if (_splitView) _fitWidth(_secondaryController);
@@ -220,8 +241,30 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   }
 
   void _toggleNotes() {
-    setState(() => _showNotes = !_showNotes);
+    setState(() {
+      _showNotes = !_showNotes;
+      if (_showNotes) _showMarginPad = false;
+    });
     _scheduleRefit();
+  }
+
+  void _toggleMarginPad() {
+    setState(() {
+      _showMarginPad = !_showMarginPad;
+      if (_showMarginPad) {
+        _showNotes = false;
+        _inkMode = true;
+        _clipMode = false;
+      }
+    });
+    _scheduleRefit();
+  }
+
+  void _toggleClipMode() {
+    setState(() {
+      _clipMode = !_clipMode;
+      if (_clipMode) _inkMode = false;
+    });
   }
 
   void _openSearch() {
@@ -246,6 +289,108 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     final current = _textSearcher.currentIndex ?? -1;
     final next = (current + delta + total) % total;
     _textSearcher.goToMatchOfIndex(next);
+  }
+
+  /// Captures a crisp 3x PDFium PNG sub-rectangle for formulas/figures and persists it.
+  Future<void> _captureAreaClip(
+    int pageNumber,
+    RoseNormalizedRect rect,
+  ) async {
+    final doc = _loadedDocument;
+    if (doc == null) return;
+    final pageIdx = (pageNumber - 1).clamp(0, doc.pages.length - 1);
+    final page = doc.pages[pageIdx];
+
+    MacMotion.hapticTick();
+    setState(() => _clipMode = false);
+
+    String? relPath;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _annotCounter += 1;
+    final clipId = 'clip_${now}_$_annotCounter';
+
+    try {
+      final baseDir =
+          _clipsBaseDir ?? (await getApplicationSupportDirectory()).path;
+      _clipsBaseDir = baseDir;
+
+      const renderScale = 3.0;
+      final fullW = page.width * renderScale;
+      final fullH = page.height * renderScale;
+      final cropX = (rect.x * fullW).round().clamp(0, fullW.round() - 1);
+      final cropY = (rect.y * fullH).round().clamp(0, fullH.round() - 1);
+      final cropW = (rect.w * fullW).round().clamp(16, 4096);
+      final cropH = (rect.h * fullH).round().clamp(16, 4096);
+
+      final rendered = await page.render(
+        x: cropX,
+        y: cropY,
+        width: cropW,
+        height: cropH,
+        fullWidth: fullW,
+        fullHeight: fullH,
+        backgroundColor: 0xFFFFFFFF,
+      );
+
+      if (rendered != null) {
+        final uiImg = await rendered.createImage();
+        final byteData = await uiImg.toByteData(format: ui.ImageByteFormat.png);
+        rendered.dispose();
+        uiImg.dispose();
+
+        if (byteData != null) {
+          final docClipsDir = Directory(
+            '$baseDir${Platform.pathSeparator}clips${Platform.pathSeparator}${widget.entry.docId}',
+          );
+          await docClipsDir.create(recursive: true);
+          final outFile = File(
+            '${docClipsDir.path}${Platform.pathSeparator}$clipId.png',
+          );
+          await outFile.writeAsBytes(byteData.buffer.asUint8List());
+          relPath = 'clips/${widget.entry.docId}/$clipId.png';
+        }
+      }
+    } catch (_) {
+      // Fallback: still record the coordinate clip even if disk write fails.
+    }
+
+    final annot = RoseAnnotation(
+      id: clipId,
+      docId: widget.entry.docId,
+      page: pageNumber,
+      kind: RoseAnnotationKind.areaClip,
+      color: RoseSemanticColor.ceruleanBlue,
+      rects: [rect],
+      imageRelPath: relPath,
+      updatedAtMs: now,
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _annotations.add(annot);
+      _annotations.sort((a, b) {
+        final pCmp = a.page.compareTo(b.page);
+        return pCmp != 0 ? pCmp : a.updatedAtMs.compareTo(b.updatedAtMs);
+      });
+      _showNotes = true;
+      _showMarginPad = false;
+    });
+
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.saveAnnotation(widget.dbPath!, annot.toRustJson());
+    }
+    _primaryController.invalidate();
+    if (_splitView) _secondaryController.invalidate();
+    _scheduleRefit();
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        width: 300,
+        content: Text('已框选摘录至批注栏 · p.$pageNumber'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   Future<void> _highlightCurrentSelection(
@@ -294,6 +439,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       id: 'hl_${now}_$_annotCounter',
       docId: widget.entry.docId,
       page: pageNumber,
+      kind: RoseAnnotationKind.highlight,
       color: semantic,
       rects: normalizedRects,
       quotedText: quoted.replaceAll(RegExp(r'\s+'), ' '),
@@ -333,10 +479,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           borderRadius: BorderRadius.circular(12),
           side: BorderSide(color: p.border),
         ),
-        title: Text(
-          '批注笔记',
-          style: Theme.of(ctx).textTheme.titleMedium,
-        ),
+        title: Text('批注笔记', style: Theme.of(ctx).textTheme.titleMedium),
         content: SizedBox(
           width: 360,
           child: TextField(
@@ -415,8 +558,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
     final buf = StringBuffer('# ${widget.entry.title}\n\n');
     for (final a in _annotations) {
-      buf.writeln('> [!${a.color.obsidianCallout}] ${a.color.label} · p.${a.page}');
+      buf.writeln(
+        '> [!${a.color.obsidianCallout}] ${a.color.label} · p.${a.page}',
+      );
       if (a.quotedText != null) buf.writeln('> ${a.quotedText}');
+      if (a.imageRelPath != null) buf.writeln('> ![[${a.imageRelPath}]]');
       if (a.comment != null) buf.writeln('>\n> *${a.comment}*');
       buf.writeln();
     }
@@ -474,11 +620,35 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     );
   }
 
-  void _paintHighlights(Canvas canvas, Rect pageRect, PdfPage page) {
+  void _paintAnnotations(Canvas canvas, Rect pageRect, PdfPage page) {
     final brightness = Theme.of(context).brightness;
     final isDarkPaper = _paperPreset.isDark;
     for (final annot in _annotations) {
       if (annot.page != page.pageNumber) continue;
+
+      if (annot.kind == RoseAnnotationKind.areaClip) {
+        final accent = annot.color.inkFor(brightness);
+        final borderPaint = Paint()
+          ..color = accent.withValues(alpha: 0.65)
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4;
+        final fillPaint = Paint()
+          ..color = accent.withValues(alpha: 0.06)
+          ..style = PaintingStyle.fill;
+        for (final nr in annot.rects) {
+          final drawRect = Rect.fromLTWH(
+            pageRect.left + nr.x * pageRect.width,
+            pageRect.top + nr.y * pageRect.height,
+            nr.w * pageRect.width,
+            nr.h * pageRect.height,
+          );
+          final rr = RRect.fromRectAndRadius(drawRect, const Radius.circular(3));
+          canvas.drawRRect(rr, fillPaint);
+          canvas.drawRRect(rr, borderPaint);
+        }
+        continue;
+      }
+
       final paint = Paint()
         ..color = annot.color.highlightFor(brightness)
         ..style = PaintingStyle.fill
@@ -509,6 +679,19 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       },
       actions: [
         PaletteAction(
+          icon: Icons.crop_free_rounded,
+          title: _clipMode ? '退出框选公式/图表' : '框选公式或图表摘录（3x 清晰截图）',
+          shortcut: 'Ctrl+Shift+S',
+          keywords: 'clip formula figure screenshot 框选 公式 图表 截图',
+          onExecute: _toggleClipMode,
+        ),
+        PaletteAction(
+          icon: Icons.grid_on_rounded,
+          title: _showMarginPad ? '收起页边点阵演算区' : '展开页边点阵演算区（手写草稿）',
+          keywords: 'margin scratchpad draft 留白 演算 草稿',
+          onExecute: _toggleMarginPad,
+        ),
+        PaletteAction(
           icon: Icons.search_rounded,
           title: '页内全文搜索',
           shortcut: 'Ctrl+F',
@@ -524,7 +707,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         ),
         PaletteAction(
           icon: Icons.save_alt_rounded,
-          title: '增量导出至 Obsidian .md 笔记',
+          title: '导出 Obsidian .md 笔记',
           keywords: 'obsidian export markdown 导出 笔记',
           onExecute: _exportObsidianFile,
         ),
@@ -580,24 +763,13 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           },
         ),
         PaletteAction(
-          icon: Icons.zoom_in_rounded,
-          title: '放大页面',
-          shortcut: 'Ctrl+=',
-          keywords: 'zoom in 放大',
-          onExecute: () => _zoomBy(_primaryController, 1.18),
-        ),
-        PaletteAction(
-          icon: Icons.zoom_out_rounded,
-          title: '缩小页面',
-          shortcut: 'Ctrl+-',
-          keywords: 'zoom out 缩小',
-          onExecute: () => _zoomBy(_primaryController, 0.85),
-        ),
-        PaletteAction(
           icon: Icons.edit_outlined,
           title: _inkMode ? '退出手写批注' : '开启手写批注',
           keywords: 'ink pen stylus 手写 批注',
-          onExecute: () => setState(() => _inkMode = !_inkMode),
+          onExecute: () => setState(() {
+            _inkMode = !_inkMode;
+            if (_inkMode) _clipMode = false;
+          }),
         ),
         PaletteAction(
           icon: Icons.fullscreen_rounded,
@@ -646,35 +818,51 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     }
   }
 
-  void _undoLastStroke() {
-    if (_undoPageStack.isEmpty) return;
-    NormalizedInkStroke? removed;
-    setState(() {
-      final page = _undoPageStack.removeLast();
-      final list = _strokesByPage[page];
-      if (list != null && list.isNotEmpty) {
-        removed = list.removeLast();
-      }
-    });
-    if (removed != null && widget.rust != null && widget.dbPath != null) {
+  void _eraseStroke(NormalizedInkStroke stroke) {
+    final list = _strokesByPage[stroke.pageNumber];
+    if (list == null) return;
+    final removed = list.remove(stroke);
+    if (!removed) return;
+    setState(() {});
+    MacMotion.hapticTick();
+    if (widget.rust != null && widget.dbPath != null) {
       widget.rust!.deleteInkStroke(
         widget.dbPath!,
-        removed!.id,
+        stroke.id,
         DateTime.now().millisecondsSinceEpoch,
       );
     }
   }
 
-  void _clearCurrentPageStrokes() {
+  void _undoLastStroke() {
+    while (_undoPageStack.isNotEmpty) {
+      final page = _undoPageStack.removeLast();
+      final list = _strokesByPage[page];
+      if (list != null && list.isNotEmpty) {
+        final removed = list.removeLast();
+        setState(() {});
+        if (widget.rust != null && widget.dbPath != null) {
+          widget.rust!.deleteInkStroke(
+            widget.dbPath!,
+            removed.id,
+            DateTime.now().millisecondsSinceEpoch,
+          );
+        }
+        return;
+      }
+    }
+  }
+
+  void _clearPageStrokes(int pageKey) {
     setState(() {
-      _strokesByPage.remove(_currentPage);
-      _undoPageStack.removeWhere((p) => p == _currentPage);
+      _strokesByPage.remove(pageKey);
+      _undoPageStack.removeWhere((p) => p == pageKey);
     });
     if (widget.rust != null && widget.dbPath != null) {
       widget.rust!.clearPageInk(
         widget.dbPath!,
         widget.entry.docId,
-        _currentPage,
+        pageKey,
         DateTime.now().millisecondsSinceEpoch,
       );
     }
@@ -686,11 +874,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   }) {
     final p = context.rose;
     final brightness = Theme.of(context).brightness;
-    final activeInkColor = _isHighlighter
+    final activeInkColor = _inkTool == RoseInkTool.highlighter
         ? _inkSemantic.highlightFor(brightness)
         : _inkSemantic.inkFor(brightness);
 
-    final allowPanZoom = !_inkMode || _palmRejection;
+    final allowPanZoom = !_clipMode && (!_inkMode || _palmRejection);
 
     final PdfPageLayoutStrategy layoutStrategy = (_twoPageSpread && !_splitView)
         ? FacingPagesLayout(
@@ -714,7 +902,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           layoutStrategy: layoutStrategy,
           panEnabled: allowPanZoom,
           scaleEnabled: allowPanZoom,
-          // Retina HiDPI crispness floor (eliminates blurry 9pt IEEE text in 2-up spread!)
           getPageRenderingScale: (context, page, ctrl, estimatedScale) {
             final dpr = MediaQuery.devicePixelRatioOf(context);
             final boosted = (estimatedScale * dpr * 1.35).clamp(2.2, 5.0);
@@ -725,7 +912,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             return boosted;
           },
           textSelectionParams: PdfTextSelectionParams(
-            enabled: !_inkMode,
+            enabled: !_inkMode && !_clipMode,
             onTextSelectionChange: (selection) {
               if (!isPrimary) return;
               final hasText = selection.hasSelectedText;
@@ -740,6 +927,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           linkHandlerParams: PdfLinkHandlerParams(
             linkColor: p.link.withValues(alpha: 0.14),
             onLinkTap: (link) {
+              if (_inkMode || _clipMode) return;
               if (link.dest != null) {
                 MacMotion.hapticTick();
                 setState(() => _previewDest = link.dest);
@@ -757,7 +945,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             offset: const Offset(0, 4),
           ),
           pagePaintCallbacks: [
-            _paintHighlights,
+            _paintAnnotations,
             if (isPrimary) _textSearcher.pageTextMatchPaintCallback,
           ],
           onViewerReady: (document, ctrl) {
@@ -792,15 +980,25 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
               child: PageInkOverlay(
                 pageNumber: page.pageNumber,
                 pageSize: pageRect.size,
-                inkEnabled: _inkMode,
+                inkEnabled: _inkMode && !_clipMode,
                 stylusOnlyPalmRejection: _palmRejection,
+                tool: _inkTool,
                 strokeColor: activeInkColor,
-                normalizedBaseWidth: 0.0034,
-                isHighlighter: _isHighlighter,
+                normalizedBaseWidth: _penWidths[_penWidthIdx],
                 strokes: _strokesByPage[page.pageNumber] ?? const [],
                 onStrokeCommitted: _addStroke,
+                onStrokeErased: _eraseStroke,
               ),
             ),
+            if (_clipMode)
+              Positioned.fill(
+                child: AreaClipOverlay(
+                  pageNumber: page.pageNumber,
+                  pageSize: pageRect.size,
+                  enabled: _clipMode,
+                  onClipSelected: _captureAreaClip,
+                ),
+              ),
           ],
         ),
       ),
@@ -850,6 +1048,10 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         _profile.isTouchTablet && MediaQuery.sizeOf(context).width < 880;
     final hasCurrentPageInk =
         (_strokesByPage[_currentPage]?.isNotEmpty ?? false);
+    final marginPageKey = kMarginScratchpadPageOffset + _currentPage;
+    final activeInkColor = _inkTool == RoseInkTool.highlighter
+        ? _inkSemantic.highlightFor(brightness)
+        : _inkSemantic.inkFor(brightness);
 
     final matchCount = _textSearcher.matches.length;
     final matchDisplay = _searchController.text.isEmpty
@@ -868,6 +1070,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             _toggleOutline,
         const SingleActivator(LogicalKeyboardKey.keyE, control: true):
             _toggleNotes,
+        const SingleActivator(
+          LogicalKeyboardKey.keyS,
+          control: true,
+          shift: true,
+        ): _toggleClipMode,
         const SingleActivator(LogicalKeyboardKey.backslash, control: true):
             _toggleSplitView,
         const SingleActivator(LogicalKeyboardKey.digit0, control: true): () {
@@ -879,7 +1086,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         const SingleActivator(LogicalKeyboardKey.minus, control: true): () =>
             _zoomBy(_primaryController, 0.85),
         const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_previewDest != null) {
+          if (_clipMode) {
+            setState(() => _clipMode = false);
+          } else if (_previewDest != null) {
             setState(() => _previewDest = null);
           } else if (_showSearch) {
             _closeSearch();
@@ -896,8 +1105,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           backgroundColor: p.background,
           body: Column(
             children: [
-              // Edge-to-edge aware header: extends sidebar fill seamlessly under
-              // Android status bar while placing all interactive controls cleanly below it.
+              // Edge-to-edge aware header
               AnimatedContainer(
                 duration: MacMotion.panel,
                 curve: MacMotion.spring,
@@ -966,7 +1174,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ),
 
-                        // Book / Paper sliding toggle (shown directly on wide screens)
                         if (!isCompactBar) ...[
                           MacSlidingToggle(
                             leftLabel: '书籍',
@@ -980,7 +1187,6 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           const SizedBox(width: 6),
                         ],
 
-                        // Paper tint swatch
                         PopupMenuButton<PaperTintPreset>(
                           tooltip: '纸面色调',
                           color: p.cardStrong,
@@ -1092,6 +1298,13 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ],
                         MacIconButton(
+                          icon: Icons.crop_free_rounded,
+                          tooltip: _profile.tooltip('框选公式/图表', 'Ctrl+Shift+S'),
+                          active: _clipMode,
+                          size: _profile.iconButtonSize,
+                          onPressed: _toggleClipMode,
+                        ),
+                        MacIconButton(
                           icon: Icons.search_rounded,
                           tooltip: _profile.tooltip('全文搜索', 'Ctrl+F'),
                           active: _showSearch,
@@ -1110,7 +1323,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                               ? Icons.more_horiz_rounded
                               : Icons.keyboard_command_key_rounded,
                           tooltip: isCompactBar
-                              ? '更多（分屏 / 双页 / 跳页 / 导出）'
+                              ? '更多（分屏 / 双页 / 页边演算 / 跳页）'
                               : _profile.tooltip('命令面板 / 跳页', 'Ctrl+K'),
                           size: _profile.iconButtonSize,
                           onPressed: _openCommandPalette,
@@ -1137,7 +1350,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                 ),
               ),
 
-              // Main reading body: Outline + Split/Single PDF + Notes Sidebar
+              // Main reading body: Outline + PDF + Margin Scratchpad / Notes Sidebar
               Expanded(
                 child: Row(
                   children: [
@@ -1253,6 +1466,67 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                 ],
                               );
                             },
+                          ),
+
+                          // Area Clip mode frosted banner hint
+                          Positioned(
+                            top: 12 + (_zenMode ? topInset : 0),
+                            left: 0,
+                            right: 0,
+                            child: IgnorePointer(
+                              ignoring: !_clipMode,
+                              child: Center(
+                                child: AnimatedSlide(
+                                  duration: MacMotion.standard,
+                                  curve: MacMotion.spring,
+                                  offset: _clipMode
+                                      ? Offset.zero
+                                      : const Offset(0, -0.5),
+                                  child: AnimatedOpacity(
+                                    duration: MacMotion.micro,
+                                    opacity: _clipMode ? 1.0 : 0.0,
+                                    child: MacFrostedSurface(
+                                      borderRadius: BorderRadius.circular(20),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 7,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                            Icons.crop_free_rounded,
+                                            size: 15,
+                                            color: p.primary,
+                                          ),
+                                          const SizedBox(width: 8),
+                                          Text(
+                                            '拖动框选公式或图表区域',
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodySmall
+                                                ?.copyWith(
+                                                  color: p.foreground,
+                                                  fontWeight: FontWeight.w500,
+                                                ),
+                                          ),
+                                          const SizedBox(width: 8),
+                                          MacIconButton(
+                                            icon: Icons.close_rounded,
+                                            tooltip: '取消框选',
+                                            size: 22,
+                                            iconSize: 14,
+                                            onPressed: () => setState(
+                                              () => _clipMode = false,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
                           ),
 
                           // Frosted macOS In-PDF Search Bar (Ctrl+F)
@@ -1465,17 +1739,22 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             right: 0,
                             bottom: 20 + bottomInset,
                             child: IgnorePointer(
-                              ignoring: !_hasSelectedText || _inkMode,
+                              ignoring:
+                                  !_hasSelectedText || _inkMode || _clipMode,
                               child: Center(
                                 child: AnimatedSlide(
                                   duration: MacMotion.standard,
                                   curve: MacMotion.spring,
-                                  offset: (_hasSelectedText && !_inkMode)
+                                  offset: (_hasSelectedText &&
+                                          !_inkMode &&
+                                          !_clipMode)
                                       ? Offset.zero
                                       : const Offset(0, 0.5),
                                   child: AnimatedOpacity(
                                     duration: MacMotion.micro,
-                                    opacity: (_hasSelectedText && !_inkMode)
+                                    opacity: (_hasSelectedText &&
+                                            !_inkMode &&
+                                            !_clipMode)
                                         ? 1.0
                                         : 0.0,
                                     child: MacFrostedSurface(
@@ -1600,7 +1879,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             ),
                           ),
 
-                          // Morphing frosted floating pen capsule
+                          // Morphing frosted floating pen capsule (Pen / Highlighter / Eraser / Width / Margin)
                           Positioned(
                             right: 18,
                             bottom: 18 + bottomInset,
@@ -1624,22 +1903,48 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                       tooltip: _inkMode ? '退出手写 (Esc)' : '手写批注',
                                       active: _inkMode,
                                       size: 32,
-                                      onPressed: () =>
-                                          setState(() => _inkMode = !_inkMode),
+                                      onPressed: () => setState(() {
+                                        _inkMode = !_inkMode;
+                                        if (_inkMode) _clipMode = false;
+                                      }),
                                     ),
                                     if (_inkMode) ...[
                                       const SizedBox(width: 2),
                                       MacIconButton(
-                                        icon: _isHighlighter
-                                            ? Icons.border_color_rounded
-                                            : Icons.create_rounded,
-                                        tooltip: _isHighlighter ? '荧光笔' : '钢笔',
-                                        active: true,
+                                        icon: Icons.create_rounded,
+                                        tooltip: '钢笔',
+                                        active: _inkTool == RoseInkTool.pen,
                                         size: 30,
                                         onPressed: () => setState(
-                                          () =>
-                                              _isHighlighter = !_isHighlighter,
+                                          () => _inkTool = RoseInkTool.pen,
                                         ),
+                                      ),
+                                      MacIconButton(
+                                        icon: Icons.border_color_rounded,
+                                        tooltip: '荧光笔',
+                                        active:
+                                            _inkTool == RoseInkTool.highlighter,
+                                        size: 30,
+                                        onPressed: () => setState(
+                                          () => _inkTool =
+                                              RoseInkTool.highlighter,
+                                        ),
+                                      ),
+                                      MacIconButton(
+                                        icon: Icons.auto_fix_normal_outlined,
+                                        tooltip: '矢量整笔橡皮擦（笔尾/侧键亦自动擦除）',
+                                        active: _inkTool == RoseInkTool.eraser,
+                                        size: 30,
+                                        onPressed: () => setState(
+                                          () => _inkTool = RoseInkTool.eraser,
+                                        ),
+                                      ),
+                                      MacIconButton(
+                                        icon: Icons.grid_on_rounded,
+                                        tooltip: '页边点阵演算区',
+                                        active: _showMarginPad,
+                                        size: 30,
+                                        onPressed: _toggleMarginPad,
                                       ),
                                       MacIconButton(
                                         icon: Icons.pan_tool_alt_outlined,
@@ -1653,13 +1958,61 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                               _palmRejection = !_palmRejection,
                                         ),
                                       ),
-                                      const SizedBox(width: 5),
+                                      Container(
+                                        width: 1,
+                                        height: 15,
+                                        margin: const EdgeInsets.symmetric(
+                                          horizontal: 5,
+                                        ),
+                                        color: p.border,
+                                      ),
+                                      // 3-step stroke width dots (fine / regular / bold)
+                                      for (var i = 0; i < 3; i++)
+                                        GestureDetector(
+                                          onTap: () {
+                                            MacMotion.hapticTick();
+                                            setState(() => _penWidthIdx = i);
+                                          },
+                                          child: Tooltip(
+                                            message: const [
+                                              '细笔',
+                                              '常规',
+                                              '粗笔',
+                                            ][i],
+                                            child: Container(
+                                              width: 20,
+                                              height: 24,
+                                              alignment: Alignment.center,
+                                              child: AnimatedContainer(
+                                                duration: MacMotion.micro,
+                                                width: 4.5 + i * 2.5,
+                                                height: 4.5 + i * 2.5,
+                                                decoration: BoxDecoration(
+                                                  color: _penWidthIdx == i
+                                                      ? p.primary
+                                                      : p.mutedForeground
+                                                          .withValues(
+                                                          alpha: 0.45,
+                                                        ),
+                                                  shape: BoxShape.circle,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      const SizedBox(width: 4),
                                       for (final sem
                                           in RoseSemanticColor.values)
                                         GestureDetector(
                                           onTap: () {
                                             MacMotion.hapticTick();
-                                            setState(() => _inkSemantic = sem);
+                                            setState(() {
+                                              _inkSemantic = sem;
+                                              if (_inkTool ==
+                                                  RoseInkTool.eraser) {
+                                                _inkTool = RoseInkTool.pen;
+                                              }
+                                            });
                                           },
                                           child: Tooltip(
                                             message: sem.label,
@@ -1668,12 +2021,12 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                               curve: MacMotion.spring,
                                               margin:
                                                   const EdgeInsets.symmetric(
-                                                horizontal: 3.5,
+                                                horizontal: 3,
                                               ),
                                               width:
-                                                  _inkSemantic == sem ? 19 : 16,
+                                                  _inkSemantic == sem ? 18 : 15,
                                               height:
-                                                  _inkSemantic == sem ? 19 : 16,
+                                                  _inkSemantic == sem ? 18 : 15,
                                               decoration: BoxDecoration(
                                                 color: sem.inkFor(brightness),
                                                 shape: BoxShape.circle,
@@ -1687,11 +2040,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                             ),
                                           ),
                                         ),
-                                      const SizedBox(width: 5),
+                                      const SizedBox(width: 4),
                                       MacIconButton(
                                         icon: Icons.undo_rounded,
                                         tooltip: '撤销一笔',
-                                        size: 30,
+                                        size: 28,
                                         onPressed: _undoPageStack.isEmpty
                                             ? null
                                             : _undoLastStroke,
@@ -1699,9 +2052,10 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                                       MacIconButton(
                                         icon: Icons.delete_sweep_outlined,
                                         tooltip: '清空当前页笔迹',
-                                        size: 30,
+                                        size: 28,
                                         onPressed: hasCurrentPageInk
-                                            ? _clearCurrentPageStrokes
+                                            ? () =>
+                                                _clearPageStrokes(_currentPage)
                                             : null,
                                       ),
                                     ],
@@ -1714,11 +2068,52 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                       ),
                     ),
 
-                    // Right Collapsible Notes / Highlights Sidebar
+                    // Per-Page Dot-Grid Margin Scratchpad (smooth spring slide-out)
                     AnimatedContainer(
                       duration: MacMotion.panel,
                       curve: MacMotion.spring,
-                      width: (_showNotes && !_zenMode) ? 276 : 0,
+                      width: _showMarginPad ? 290 : 0,
+                      decoration: BoxDecoration(
+                        border: Border(
+                          left: BorderSide(
+                            color: _showMarginPad
+                                ? p.border
+                                : Colors.transparent,
+                          ),
+                        ),
+                      ),
+                      child: ClipRect(
+                        child: OverflowBox(
+                          alignment: Alignment.topRight,
+                          minWidth: 290,
+                          maxWidth: 290,
+                          child: AnimatedOpacity(
+                            duration: MacMotion.standard,
+                            opacity: _showMarginPad ? 1.0 : 0.0,
+                            child: PageMarginScratchpad(
+                              currentPage: _currentPage,
+                              paperPreset: _paperPreset,
+                              stylusOnlyPalmRejection: _palmRejection,
+                              tool: _inkTool,
+                              strokeColor: activeInkColor,
+                              normalizedBaseWidth: _penWidths[_penWidthIdx],
+                              strokes: _strokesByPage[marginPageKey] ?? const [],
+                              onStrokeCommitted: _addStroke,
+                              onStrokeErased: _eraseStroke,
+                              onClearScratchpad: () =>
+                                  _clearPageStrokes(marginPageKey),
+                              onClose: _toggleMarginPad,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+
+                    // Right Collapsible Notes / Highlights / Formula Clips Sidebar
+                    AnimatedContainer(
+                      duration: MacMotion.panel,
+                      curve: MacMotion.spring,
+                      width: (_showNotes && !_zenMode) ? 284 : 0,
                       decoration: BoxDecoration(
                         color: p.sidebar,
                         border: Border(
@@ -1732,13 +2127,14 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                       child: ClipRect(
                         child: OverflowBox(
                           alignment: Alignment.topRight,
-                          minWidth: 276,
-                          maxWidth: 276,
+                          minWidth: 284,
+                          maxWidth: 284,
                           child: AnimatedOpacity(
                             duration: MacMotion.standard,
                             opacity: (_showNotes && !_zenMode) ? 1.0 : 0.0,
                             child: ReaderNotesSidebar(
                               annotations: _annotations,
+                              clipsBaseDir: _clipsBaseDir,
                               onJumpToPage: (page) {
                                 if (_primaryController.isReady) {
                                   _primaryController.goToPage(pageNumber: page);

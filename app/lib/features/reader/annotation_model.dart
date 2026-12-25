@@ -27,27 +27,44 @@ class RoseNormalizedRect {
       );
 }
 
-/// Persistent PDF highlight / note annotation synced with `rust/rose_core` SQLite
-/// and exportable as Obsidian Markdown Callouts.
+enum RoseAnnotationKind {
+  highlight('highlight'),
+  areaClip('area_clip');
+
+  const RoseAnnotationKind(this.wireName);
+  final String wireName;
+
+  static RoseAnnotationKind fromWire(String? wire) =>
+      wire == 'area_clip' ? RoseAnnotationKind.areaClip : RoseAnnotationKind.highlight;
+}
+
+/// Persistent PDF highlight or formula/figure area-clip annotation synced with
+/// `rust/rose_core` SQLite and exportable as Obsidian Markdown Callouts.
 class RoseAnnotation {
   const RoseAnnotation({
     required this.id,
     required this.docId,
     required this.page,
+    this.kind = RoseAnnotationKind.highlight,
     required this.color,
     required this.rects,
     this.quotedText,
     this.comment,
+    this.imageRelPath,
     required this.updatedAtMs,
   });
 
   final String id;
   final String docId;
   final int page;
+  final RoseAnnotationKind kind;
   final RoseSemanticColor color;
   final List<RoseNormalizedRect> rects;
   final String? quotedText;
   final String? comment;
+
+  /// Relative path under app support dir (e.g. `clips/<doc_id>/<id>.png`).
+  final String? imageRelPath;
   final int updatedAtMs;
 
   RoseAnnotation copyWith({
@@ -59,10 +76,12 @@ class RoseAnnotation {
         id: id,
         docId: docId,
         page: page,
+        kind: kind,
         color: color ?? this.color,
         rects: rects,
         quotedText: quotedText,
         comment: comment ?? this.comment,
+        imageRelPath: imageRelPath,
         updatedAtMs: updatedAtMs ?? this.updatedAtMs,
       );
 
@@ -70,12 +89,12 @@ class RoseAnnotation {
         'id': id,
         'doc_id': docId,
         'page': page,
-        'kind': 'highlight',
+        'kind': kind.wireName,
         'color': color.id,
         'rects': rects.map((r) => r.toRustJson()).toList(),
         'quoted_text': quotedText,
         'comment': comment,
-        'image_rel_path': null,
+        'image_rel_path': imageRelPath,
         'updated_at_ms': updatedAtMs,
         'device_id': Platform.operatingSystem,
         'deleted': false,
@@ -95,10 +114,12 @@ class RoseAnnotation {
       id: j['id'] as String,
       docId: j['doc_id'] as String,
       page: (j['page'] as num).toInt(),
+      kind: RoseAnnotationKind.fromWire(j['kind'] as String?),
       color: sem,
       rects: rects,
       quotedText: j['quoted_text'] as String?,
       comment: j['comment'] as String?,
+      imageRelPath: j['image_rel_path'] as String?,
       updatedAtMs: (j['updated_at_ms'] as num).toInt(),
     );
   }

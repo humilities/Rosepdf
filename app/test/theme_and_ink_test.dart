@@ -24,10 +24,27 @@ void main() {
     expect(PrussianBlossomPalette.dark.card, const Color(0xE80E2F50));
   });
 
-  test('Normalized ink points scale faithfully across zoom levels', () {
+  test('Normalized ink points scale faithfully and eraser hit-test works', () {
     const pt = NormalizedInkPoint(nx: 0.25, ny: 0.5, pressure: 0.8);
     expect(pt.toPageOffset(const Size(600, 800)), const Offset(150, 400));
     expect(pt.toPageOffset(const Size(1200, 1600)), const Offset(300, 800));
+
+    final stroke = NormalizedInkStroke(
+      id: 's1',
+      pageNumber: 1,
+      color: const Color(0xFF0E3F6E),
+      normalizedWidth: 0.0034,
+      isHighlighter: false,
+      updatedAtMs: 100,
+      points: const [
+        NormalizedInkPoint(nx: 0.1, ny: 0.2, pressure: 0.7),
+        NormalizedInkPoint(nx: 0.5, ny: 0.2, pressure: 0.7),
+      ],
+    );
+    // Midpoint on segment is hit
+    expect(strokeHitByEraser(stroke, const Offset(0.3, 0.21), 0.022), isTrue);
+    // Far away point is missed
+    expect(strokeHitByEraser(stroke, const Offset(0.8, 0.8), 0.022), isFalse);
   });
 
   test('All 5 paper presets are configured with expected dark/light flags', () {
