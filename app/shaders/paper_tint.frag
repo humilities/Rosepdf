@@ -18,8 +18,9 @@ void main() {
     float chroma = maxC - minC;
     float lum = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
 
-    // Neutral mask: 1.0 for paper/text/grayscale equations, 0.0 for colored charts & photos.
-    float neutralMask = 1.0 - smoothstep(0.05, 0.22, chroma);
+    // Neutral mask: 1.0 for white paper, black text & grayscale equations;
+    // 0.0 for colored charts, heatmaps, photos & Prussian semantic ink/highlights.
+    float neutralMask = 1.0 - smoothstep(0.04, 0.16, chroma);
 
     // Map grayscale [0..1] smoothly from ink color -> paper color.
     vec3 tintedNeutral = mix(uInkColor, uPaperColor, smoothstep(0.04, 0.96, lum));
@@ -27,9 +28,9 @@ void main() {
     // Preserve true hues on colored figures while harmonizing brightness with the sheet.
     vec3 protectedColor;
     if (uDarkMode > 0.5) {
-        // Prussian Blossom soft-knee highlight compression (prevents dazzling bright patches on dark paper).
-        float knee = 0.70;
-        float ceiling = 0.86;
+        // Prussian Blossom soft-knee highlight compression (prevents dazzling patches on dark paper).
+        float knee = 0.68;
+        float ceiling = 0.88;
         float compLum = lum;
         if (lum > knee) {
             float t = (lum - knee) / max(1.0 - knee, 0.001);
@@ -37,11 +38,11 @@ void main() {
         }
         float scale = (lum > 0.001) ? (compLum / lum) : 1.0;
         protectedColor = clamp(rgb * scale, 0.0, 1.0);
-        // Subtle ambient tint into dark paper shadows
-        protectedColor = mix(protectedColor, uPaperColor, 0.08 * (1.0 - chroma));
+        // Gentle cyanotype shadow harmony for low-chroma colored fringes
+        protectedColor = mix(protectedColor, uPaperColor, 0.06 * (1.0 - chroma));
     } else {
         // Warm archival paper glaze over light-mode figures without distorting hue.
-        vec3 warmGlaze = rgb * mix(vec3(1.0), uPaperColor / vec3(0.97), 0.55);
+        vec3 warmGlaze = rgb * mix(vec3(1.0), uPaperColor / vec3(0.97), 0.50);
         protectedColor = clamp(warmGlaze, 0.0, 1.0);
     }
 

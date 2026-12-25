@@ -9,6 +9,14 @@
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+
 #ifndef DWMWA_CAPTION_COLOR
 #define DWMWA_CAPTION_COLOR 35
 #endif
@@ -26,6 +34,17 @@ COLORREF RgbHexToColorRef(uint32_t rgb) {
   return RGB(r, g, b);
 }
 
+std::wstring Utf8ToWide(const std::string& utf8) {
+  if (utf8.empty()) return std::wstring();
+  int len = ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                                  static_cast<int>(utf8.size()), nullptr, 0);
+  if (len <= 0) return std::wstring();
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(),
+                        static_cast<int>(utf8.size()), out.data(), len);
+  return out;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -40,10 +59,15 @@ void FlutterWindow::ApplyTitleBarTheme(bool is_dark, uint32_t caption_rgb,
   BOOL dark = is_dark ? TRUE : FALSE;
   ::DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
                           sizeof(dark));
+  DWORD corner_pref = 2;  // DWMWCP_ROUND (Windows 11 rounded corners)
+  ::DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref,
+                          sizeof(corner_pref));
   COLORREF caption = RgbHexToColorRef(caption_rgb);
   COLORREF text = RgbHexToColorRef(text_rgb);
   ::DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
   ::DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text, sizeof(text));
+  COLORREF border = RgbHexToColorRef(is_dark ? 0x16395C : 0xDCD6C8);
+  ::DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
 }
 
 bool FlutterWindow::OnCreate() {
@@ -107,6 +131,14 @@ bool FlutterWindow::OnCreate() {
               }
             }
             ApplyTitleBarTheme(is_dark, caption_rgb, text_rgb);
+          }
+          result->Success();
+        } else if (call.method_name() == "setWindowTitle") {
+          if (const auto* title = std::get_if<std::string>(call.arguments())) {
+            HWND hwnd = GetHandle();
+            if (hwnd) {
+              ::SetWindowTextW(hwnd, Utf8ToWide(*title).c_str());
+            }
           }
           result->Success();
         } else {

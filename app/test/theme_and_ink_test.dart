@@ -87,6 +87,24 @@ void main() {
     expect(find.text('浅色 · 宣纸'), findsOneWidget);
   });
 
+  testWidgets('LibraryHomePage adapts cleanly to Windows 2:3 portrait launch size', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(660, 980);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    await tester.pumpWidget(const RosePdfApp());
+    expect(find.byKey(const ValueKey('brand')), findsOneWidget);
+    expect(find.text('全部').hitTestable(), findsOneWidget);
+    expect(find.text('论文').hitTestable(), findsOneWidget);
+    expect(find.text('书籍').hitTestable(), findsOneWidget);
+
+    await tester.tap(find.text('论文').hitTestable());
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('MacSlidingToggle & RoseCommandPalette page jump work smoothly', (
     tester,
   ) async {

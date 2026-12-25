@@ -10,7 +10,10 @@ import '../theme/prussian_blossom_theme.dart';
 class WindowChrome {
   static const _channel = MethodChannel('rosepdf/window');
 
-  static Future<void> syncTheme(PrussianBlossomPalette palette) async {
+  static Future<void> syncTheme(
+    PrussianBlossomPalette palette, {
+    bool matchReaderCanvas = false,
+  }) async {
     if (Platform.isAndroid || Platform.isIOS) {
       SystemChrome.setSystemUIOverlayStyle(
         SystemUiOverlayStyle(
@@ -29,14 +32,24 @@ class WindowChrome {
     }
 
     if (!Platform.isWindows) return;
+    final captionColor = matchReaderCanvas ? palette.background : palette.sidebar;
     try {
       await _channel.invokeMethod<void>('setTitleBarTheme', <String, Object>{
         'isDark': palette.isDark,
-        'captionRgb': palette.sidebar.toARGB32() & 0x00FFFFFF,
+        'captionRgb': captionColor.toARGB32() & 0x00FFFFFF,
         'textRgb': palette.foreground.toARGB32() & 0x00FFFFFF,
       });
     } catch (_) {
       // Safe no-op in tests or older Windows builds without DWM caption coloring.
+    }
+  }
+
+  static Future<void> setWindowTitle(String title) async {
+    if (!Platform.isWindows) return;
+    try {
+      await _channel.invokeMethod<void>('setWindowTitle', title);
+    } catch (_) {
+      // Safe no-op in tests.
     }
   }
 

@@ -20,7 +20,7 @@ class PaletteAction {
   final VoidCallback onExecute;
 }
 
-/// Spotlight / Linear-style frosted Command Palette (`Ctrl+K`).
+/// Spotlight / macOS Tahoe-style frosted Command Palette (`Ctrl+K`).
 /// Typing a number directly offers "跳转到第 N 页".
 class RoseCommandPalette extends StatefulWidget {
   const RoseCommandPalette({
@@ -40,15 +40,15 @@ class RoseCommandPalette extends StatefulWidget {
     required int totalPages,
     required ValueChanged<int> onJumpToPage,
   }) {
-    MacMotion.hapticTick();
+    MacMotion.hapticImpact();
     return showGeneralDialog<void>(
       context: context,
       barrierDismissible: true,
       barrierLabel: '命令面板',
-      barrierColor: Colors.black.withValues(alpha: 0.22),
+      barrierColor: Colors.black.withValues(alpha: 0.20),
       transitionDuration: MacMotion.standard,
       pageBuilder: (_, _, _) => Align(
-        alignment: const Alignment(0, -0.32),
+        alignment: const Alignment(0, -0.28),
         child: Material(
           color: Colors.transparent,
           child: RoseCommandPalette(
@@ -61,13 +61,13 @@ class RoseCommandPalette extends StatefulWidget {
       transitionBuilder: (_, animation, _, child) {
         final curved = CurvedAnimation(
           parent: animation,
-          curve: MacMotion.spring,
-          reverseCurve: Curves.easeInCubic,
+          curve: MacMotion.springSettle,
+          reverseCurve: MacMotion.exit,
         );
         return FadeTransition(
           opacity: curved,
           child: ScaleTransition(
-            scale: Tween<double>(begin: 0.96, end: 1.0).animate(curved),
+            scale: Tween<double>(begin: 0.95, end: 1.0).animate(curved),
             child: child,
           ),
         );
@@ -164,14 +164,25 @@ class _RoseCommandPaletteState extends State<RoseCommandPalette> {
         }
       },
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 400),
+        constraints: const BoxConstraints(maxWidth: 460, maxHeight: 420),
         child: MacFrostedSurface(
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(24),
+          padding: const EdgeInsets.all(10),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 12, 14, 10),
+              // Soft tonal search well — zero straight Divider line
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: p.foreground.withValues(
+                    alpha: p.isDark ? 0.08 : 0.055,
+                  ),
+                  borderRadius: BorderRadius.circular(16),
+                ),
                 child: Row(
                   children: [
                     Icon(
@@ -202,23 +213,23 @@ class _RoseCommandPaletteState extends State<RoseCommandPalette> {
                     ),
                     Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 2,
+                        horizontal: 7,
+                        vertical: 2.5,
                       ),
                       decoration: BoxDecoration(
-                        color: p.foreground.withValues(alpha: 0.06),
-                        borderRadius: BorderRadius.circular(4),
+                        color: p.cardStrong.withValues(alpha: 0.7),
+                        borderRadius: BorderRadius.circular(999),
                       ),
                       child: Text(
                         'ESC',
                         style: Theme.of(context).textTheme.labelMedium
-                            ?.copyWith(fontSize: 10.5, color: p.mutedForeground),
+                            ?.copyWith(fontSize: 10, color: p.mutedForeground),
                       ),
                     ),
                   ],
                 ),
               ),
-              Divider(height: 1, color: p.border),
+              const SizedBox(height: 8),
               Flexible(
                 child: items.isEmpty
                     ? Padding(
@@ -230,10 +241,7 @@ class _RoseCommandPaletteState extends State<RoseCommandPalette> {
                       )
                     : ListView.builder(
                         shrinkWrap: true,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 6,
-                        ),
+                        padding: const EdgeInsets.symmetric(vertical: 2),
                         itemCount: items.length,
                         itemBuilder: (_, idx) {
                           final item = items[idx];
@@ -244,28 +252,29 @@ class _RoseCommandPaletteState extends State<RoseCommandPalette> {
                               onTap: () => _runAction(item),
                               child: AnimatedContainer(
                                 duration: MacMotion.micro,
+                                curve: MacMotion.spring,
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 9,
+                                  horizontal: 12,
+                                  vertical: 10,
                                 ),
                                 decoration: BoxDecoration(
                                   color: selected
                                       ? p.primary.withValues(
-                                          alpha: p.isDark ? 0.18 : 0.10,
+                                          alpha: p.isDark ? 0.20 : 0.11,
                                         )
                                       : Colors.transparent,
-                                  borderRadius: BorderRadius.circular(8),
+                                  borderRadius: BorderRadius.circular(13),
                                 ),
                                 child: Row(
                                   children: [
                                     Icon(
                                       item.icon,
-                                      size: 16,
+                                      size: 17,
                                       color: selected
                                           ? p.primary
                                           : p.mutedForeground,
                                     ),
-                                    const SizedBox(width: 10),
+                                    const SizedBox(width: 11),
                                     Expanded(
                                       child: Text(
                                         item.title,
@@ -281,15 +290,28 @@ class _RoseCommandPaletteState extends State<RoseCommandPalette> {
                                       ),
                                     ),
                                     if (item.shortcut != null)
-                                      Text(
-                                        item.shortcut!,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .labelMedium
-                                            ?.copyWith(
-                                              fontSize: 11,
-                                              color: p.mutedForeground,
-                                            ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: p.foreground.withValues(
+                                            alpha: 0.06,
+                                          ),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          item.shortcut!,
+                                          style: Theme.of(context)
+                                              .textTheme
+                                              .labelMedium
+                                              ?.copyWith(
+                                                fontSize: 10.5,
+                                                color: p.mutedForeground,
+                                              ),
+                                        ),
                                       ),
                                   ],
                                 ),

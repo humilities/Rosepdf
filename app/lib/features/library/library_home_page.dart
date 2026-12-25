@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
 
@@ -9,6 +10,7 @@ import '../../core/rust_bridge.dart';
 import '../../theme/paper_presets.dart';
 import '../../theme/prussian_blossom_theme.dart';
 import '../../widgets/mac_motion.dart';
+import '../bridge/sync_zotero_sheet.dart';
 import '../reader/pdf_reader_page.dart';
 
 class LibraryDocEntry {
@@ -111,11 +113,98 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   RoseCoreBridge? _rust;
   String? _dbPath;
 
+  static const MethodChannel _deepLinkChannel = MethodChannel(
+    'rosepdf/deep_link',
+  );
+
   @override
   void initState() {
     super.initState();
     _rust = RoseCoreBridge.tryLoad();
-    _loadPersistedLibrary();
+    _loadPersistedLibrary().then((_) => _initDeepLinks());
+  }
+
+  Future<void> _initDeepLinks() async {
+    if (!Platform.isAndroid) return;
+    _deepLinkChannel.setMethodCallHandler((call) async {
+      if (call.method == 'onUri' && call.arguments is String) {
+        _handleIncomingUri(call.arguments as String);
+      }
+    });
+    try {
+      final initial = await _deepLinkChannel.invokeMethod<String>(
+        'getInitialUri',
+      );
+      if (initial != null && initial.isNotEmpty) {
+        _handleIncomingUri(initial);
+      }
+    } catch (_) {}
+  }
+
+  void _handleIncomingUri(String rawUri) {
+    if (!mounted) return;
+    final uri = Uri.tryParse(rawUri);
+    if (uri == null) return;
+    if (uri.scheme == 'rosepdf' && uri.host == 'open') {
+      final docId = uri.queryParameters['doc'];
+      final page = int.tryParse(uri.queryParameters['page'] ?? '') ?? 1;
+      if (docId == null || docId.isEmpty) return;
+      final idx = _recentDocs.indexWhere((d) => d.docId == docId);
+      if (idx >= 0) {
+        _openReader(_recentDocs[idx].copyWith(currentPage: page));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            behavior: SnackBarBehavior.floating,
+            width: 340,
+            content: Text('未在本地书库找到文档（$docId），请先导入或通过 WebDAV/Zotero 同步'),
+          ),
+        );
+      }
+    }
+  }
+
+  Future<void> _openLocalPdfFile(File file, {String? customTitle}) async {
+    if (!file.existsSync() || !mounted) return;
+    final path = file.path;
+    final fileSize = await file.length();
+    final fp = _rust?.computeFingerprint(path);
+    final docId = fp?.docId ?? path.hashCode.toRadixString(16).padLeft(16, '0');
+    final fileName = path.split(Platform.pathSeparator).last;
+    final title = (customTitle != null && customTitle.trim().isNotEmpty)
+        ? customTitle.trim()
+        : fileName.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    final existingIdx = _recentDocs.indexWhere((d) => d.docId == docId);
+    final entry = existingIdx >= 0
+        ? _recentDocs[existingIdx].copyWith(lastOpenedMs: now)
+        : LibraryDocEntry(
+            title: title,
+            filePath: path,
+            docId: docId,
+            fileSizeBytes: fileSize,
+            isPaper: true,
+            lastOpenedMs: now,
+          );
+
+    setState(() {
+      _recentDocs.removeWhere((d) => d.docId == docId);
+      _recentDocs.insert(0, entry);
+    });
+    _persistDoc(entry);
+    if (mounted) _openReader(entry);
+  }
+
+  void _openSyncAndZotero() {
+    showSyncAndZoteroSheet(
+      context,
+      rust: _rust,
+      dbPath: _dbPath,
+      onLibraryReloaded: _loadPersistedLibrary,
+      onOpenDownloadedPdf: (file, title) =>
+          _openLocalPdfFile(file, customTitle: title),
+    );
   }
 
   Future<void> _loadPersistedLibrary() async {
@@ -253,7 +342,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     final p = context.rose;
     final profile = RoseDeviceProfile.current();
     final textTheme = Theme.of(context).textTheme;
-    final isCompactWidth = MediaQuery.sizeOf(context).width < 720;
+    final isCompactWidth = MediaQuery.sizeOf(context).width < 760;
     final effectiveSidebarOpen = _sidebarOpen && !isCompactWidth;
 
     final filteredDocs = _recentDocs.where((d) {
@@ -357,6 +446,14 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                           ),
                           const Spacer(),
                           _MacSidebarRow(
+                            icon: Icons.cloud_sync_rounded,
+                            label: '云同步 · Zotero',
+                            count: 0,
+                            selected: false,
+                            onTap: _openSyncAndZotero,
+                          ),
+                          const SizedBox(height: 2),
+                          _MacSidebarRow(
                             icon: widget.isDark
                                 ? Icons.wb_sunny_outlined
                                 : Icons.nights_stay_outlined,
@@ -407,15 +504,16 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // Minimal Unified Sheet Header
+                    // Minimal Unified Sheet Header (zero straight divider line)
                     Padding(
-                      padding: const EdgeInsets.fromLTRB(22, 16, 24, 14),
+                      padding: const EdgeInsets.fromLTRB(20, 14, 20, 10),
                       child: Row(
                         children: [
                           if (!isCompactWidth) ...[
                             MacIconButton(
                               icon: Icons.view_sidebar_outlined,
                               tooltip: _sidebarOpen ? '收起侧栏' : '展开侧栏',
+                              circular: true,
                               size: profile.iconButtonSize,
                               onPressed: () => setState(
                                 () => _sidebarOpen = !_sidebarOpen,
@@ -427,15 +525,22 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                             duration: MacMotion.standard,
                             switchInCurve: MacMotion.spring,
                             child: Text(
-                              sectionTitle,
-                              key: ValueKey(sectionTitle),
-                              style: textTheme.titleMedium?.copyWith(
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
+                              isCompactWidth ? 'RosePDF' : sectionTitle,
+                              key: ValueKey(
+                                isCompactWidth ? 'brand' : sectionTitle,
                               ),
+                              style: isCompactWidth
+                                  ? textTheme.headlineSmall?.copyWith(
+                                      fontSize: 17,
+                                      letterSpacing: -0.2,
+                                    )
+                                  : textTheme.titleMedium?.copyWith(
+                                      fontSize: 16,
+                                      fontWeight: FontWeight.w600,
+                                    ),
                             ),
                           ),
-                          if (filteredDocs.isNotEmpty) ...[
+                          if (!isCompactWidth && filteredDocs.isNotEmpty) ...[
                             const SizedBox(width: 8),
                             Text(
                               '${filteredDocs.length}',
@@ -445,7 +550,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                             ),
                           ],
                           const Spacer(),
-                          if (_recentDocs.isNotEmpty) ...[
+                          if (_recentDocs.isNotEmpty && !isCompactWidth) ...[
                             SizedBox(
                               width: 196,
                               height: 30,
@@ -475,11 +580,11 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                                     horizontal: 10,
                                   ),
                                   border: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(7),
+                                    borderRadius: BorderRadius.circular(999),
                                     borderSide: BorderSide.none,
                                   ),
                                   focusedBorder: OutlineInputBorder(
-                                    borderRadius: BorderRadius.circular(7),
+                                    borderRadius: BorderRadius.circular(999),
                                     borderSide: BorderSide(
                                       color: p.cardBorder,
                                       width: 0.8,
@@ -489,6 +594,8 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                               ),
                             ),
                             const SizedBox(width: 10),
+                          ],
+                          if (_recentDocs.isNotEmpty) ...[
                             MacSlidingToggle(
                               leftLabel: '封面',
                               rightLabel: '列表',
@@ -496,7 +603,28 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                               onChanged: (isList) =>
                                   setState(() => _gridMode = !isList),
                             ),
-                            const SizedBox(width: 10),
+                            const SizedBox(width: 8),
+                          ],
+                          if (isCompactWidth) ...[
+                            MacIconButton(
+                              icon: Icons.cloud_sync_rounded,
+                              tooltip: 'WebDAV 云同步与 Zotero',
+                              circular: true,
+                              size: 30,
+                              onPressed: _openSyncAndZotero,
+                            ),
+                            const SizedBox(width: 4),
+                            MacIconButton(
+                              icon: widget.isDark
+                                  ? Icons.wb_sunny_outlined
+                                  : Icons.nights_stay_outlined,
+                              tooltip:
+                                  widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
+                              circular: true,
+                              size: 30,
+                              onPressed: widget.onToggleDark,
+                            ),
+                            const SizedBox(width: 8),
                           ],
                           _MacTintedActionButton(
                             icon: Icons.add_rounded,
@@ -506,7 +634,70 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                         ],
                       ),
                     ),
-                    Divider(height: 1, color: p.border.withValues(alpha: 0.6)),
+                    if (isCompactWidth)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 184,
+                              child: MacPillSegmentedControl<String>(
+                                height: 28,
+                                options: const [
+                                  ('all', '全部'),
+                                  ('paper', '论文'),
+                                  ('book', '书籍'),
+                                ],
+                                selected: _selectedFilter,
+                                onChanged: (v) =>
+                                    setState(() => _selectedFilter = v),
+                              ),
+                            ),
+                            if (_recentDocs.isNotEmpty) ...[
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: SizedBox(
+                                  height: 28,
+                                  child: TextField(
+                                    controller: _searchController,
+                                    onChanged: (v) =>
+                                        setState(() => _query = v),
+                                    style: textTheme.bodySmall?.copyWith(
+                                      color: p.foreground,
+                                    ),
+                                    decoration: InputDecoration(
+                                      hintText: '搜索文档...',
+                                      hintStyle: textTheme.bodySmall,
+                                      prefixIcon: Icon(
+                                        Icons.search_rounded,
+                                        size: 14,
+                                        color: p.mutedForeground,
+                                      ),
+                                      prefixIconConstraints:
+                                          const BoxConstraints(minWidth: 30),
+                                      filled: true,
+                                      fillColor: p.foreground.withValues(
+                                        alpha: p.isDark ? 0.055 : 0.045,
+                                      ),
+                                      contentPadding:
+                                          const EdgeInsets.symmetric(
+                                        vertical: 0,
+                                        horizontal: 10,
+                                      ),
+                                      border: OutlineInputBorder(
+                                        borderRadius: BorderRadius.circular(
+                                          999,
+                                        ),
+                                        borderSide: BorderSide.none,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
 
                     // Content area: Cover Grid or Clean List
                     Expanded(
