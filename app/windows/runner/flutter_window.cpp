@@ -1,18 +1,58 @@
 #include "flutter_window.h"
 
+#include <dwmapi.h>
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
+#endif
+
+namespace {
+
+COLORREF RgbHexToColorRef(uint32_t rgb) {
+  BYTE r = static_cast<BYTE>((rgb >> 16) & 0xFF);
+  BYTE g = static_cast<BYTE>((rgb >> 8) & 0xFF);
+  BYTE b = static_cast<BYTE>(rgb & 0xFF);
+  return RGB(r, g, b);
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
 
 FlutterWindow::~FlutterWindow() {}
 
+void FlutterWindow::ApplyTitleBarTheme(bool is_dark, uint32_t caption_rgb,
+                                       uint32_t text_rgb) {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  BOOL dark = is_dark ? TRUE : FALSE;
+  ::DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark,
+                          sizeof(dark));
+  COLORREF caption = RgbHexToColorRef(caption_rgb);
+  COLORREF text = RgbHexToColorRef(text_rgb);
+  ::DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+  ::DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text, sizeof(text));
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+  // Match default Light Prussian Blossom archival paper immediately on launch.
+  ApplyTitleBarTheme(false, 0xECE9E1, 0x102A43);
 
   RECT frame = GetClientArea();
 
@@ -25,6 +65,55 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+
+  window_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "rosepdf/window",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  window_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (call.method_name() == "setTitleBarTheme") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args) {
+            bool is_dark = false;
+            uint32_t caption_rgb = 0xECE9E1;
+            uint32_t text_rgb = 0x102A43;
+            auto it_dark = args->find(flutter::EncodableValue("isDark"));
+            if (it_dark != args->end()) {
+              if (const auto* b = std::get_if<bool>(&it_dark->second)) {
+                is_dark = *b;
+              }
+            }
+            auto it_cap = args->find(flutter::EncodableValue("captionRgb"));
+            if (it_cap != args->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_cap->second)) {
+                caption_rgb = static_cast<uint32_t>(*v);
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_cap->second)) {
+                caption_rgb = static_cast<uint32_t>(*v64);
+              }
+            }
+            auto it_txt = args->find(flutter::EncodableValue("textRgb"));
+            if (it_txt != args->end()) {
+              if (const auto* v = std::get_if<int32_t>(&it_txt->second)) {
+                text_rgb = static_cast<uint32_t>(*v);
+              } else if (const auto* v64 =
+                             std::get_if<int64_t>(&it_txt->second)) {
+                text_rgb = static_cast<uint32_t>(*v64);
+              }
+            }
+            ApplyTitleBarTheme(is_dark, caption_rgb, text_rgb);
+          }
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
+
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +129,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  window_channel_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

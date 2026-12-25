@@ -2,61 +2,79 @@ import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
 
-class InkSample {
-  const InkSample({
-    required this.offset,
+/// A single ink sample stored in normalized PDF page coordinates `[0.0, 1.0]`.
+class NormalizedInkPoint {
+  const NormalizedInkPoint({
+    required this.nx,
+    required this.ny,
     required this.pressure,
   });
 
-  final Offset offset;
+  final double nx;
+  final double ny;
   final double pressure;
+
+  Offset toPageOffset(Size pageSize) =>
+      Offset(nx * pageSize.width, ny * pageSize.height);
 }
 
-class LiveInkStroke {
-  LiveInkStroke({
+/// Resolution-independent vector ink stroke anchored to a specific PDF page.
+class NormalizedInkStroke {
+  NormalizedInkStroke({
+    required this.pageNumber,
     required this.color,
-    required this.baseWidth,
+    required this.normalizedWidth,
     required this.isHighlighter,
     required this.points,
   });
 
+  final int pageNumber;
   final Color color;
-  final double baseWidth;
+
+  /// Width expressed as a fraction of the page width (scales seamlessly with zoom).
+  final double normalizedWidth;
   final bool isHighlighter;
-  final List<InkSample> points;
+  final List<NormalizedInkPoint> points;
 }
 
-/// Interactive vector ink overlay with pressure sensitivity and stylus-only palm rejection.
-class StylusInkOverlay extends StatefulWidget {
-  const StylusInkOverlay({
+/// Per-page vector ink layer mounted inside `pdfrx`'s `pageOverlaysBuilder`.
+///
+/// Strokes are captured and rendered in normalized `[0, 1]` page space so they
+/// stay glued to PDF text/equations across scroll, zoom, resize, and split view.
+class PageInkOverlay extends StatefulWidget {
+  const PageInkOverlay({
     super.key,
-    required this.enabled,
+    required this.pageNumber,
+    required this.pageSize,
+    required this.inkEnabled,
     required this.stylusOnlyPalmRejection,
     required this.strokeColor,
-    required this.baseWidth,
+    required this.normalizedBaseWidth,
     required this.isHighlighter,
     required this.strokes,
     required this.onStrokeCommitted,
   });
 
-  final bool enabled;
+  final int pageNumber;
+  final Size pageSize;
+  final bool inkEnabled;
   final bool stylusOnlyPalmRejection;
   final Color strokeColor;
-  final double baseWidth;
+  final double normalizedBaseWidth;
   final bool isHighlighter;
-  final List<LiveInkStroke> strokes;
-  final ValueChanged<LiveInkStroke> onStrokeCommitted;
+  final List<NormalizedInkStroke> strokes;
+  final ValueChanged<NormalizedInkStroke> onStrokeCommitted;
 
   @override
-  State<StylusInkOverlay> createState() => _StylusInkOverlayState();
+  State<PageInkOverlay> createState() => _PageInkOverlayState();
 }
 
-class _StylusInkOverlayState extends State<StylusInkOverlay> {
-  LiveInkStroke? _activeStroke;
+class _PageInkOverlayState extends State<PageInkOverlay> {
+  NormalizedInkStroke? _activeStroke;
   int? _activePointerId;
 
   bool _acceptsPointer(PointerEvent event) {
-    if (!widget.enabled) return false;
+    if (!widget.inkEnabled) return false;
     if (widget.stylusOnlyPalmRejection) {
       return event.kind == PointerDeviceKind.stylus ||
           event.kind == PointerDeviceKind.invertedStylus;
@@ -73,20 +91,26 @@ class _StylusInkOverlayState extends State<StylusInkOverlay> {
     return p.clamp(0.25, 1.0);
   }
 
+  NormalizedInkPoint _toNormalized(PointerEvent event) {
+    final w = widget.pageSize.width <= 0 ? 1.0 : widget.pageSize.width;
+    final h = widget.pageSize.height <= 0 ? 1.0 : widget.pageSize.height;
+    return NormalizedInkPoint(
+      nx: (event.localPosition.dx / w).clamp(0.0, 1.0),
+      ny: (event.localPosition.dy / h).clamp(0.0, 1.0),
+      pressure: _normalizedPressure(event),
+    );
+  }
+
   void _onPointerDown(PointerDownEvent event) {
     if (!_acceptsPointer(event) || _activePointerId != null) return;
     _activePointerId = event.pointer;
     setState(() {
-      _activeStroke = LiveInkStroke(
+      _activeStroke = NormalizedInkStroke(
+        pageNumber: widget.pageNumber,
         color: widget.strokeColor,
-        baseWidth: widget.baseWidth,
+        normalizedWidth: widget.normalizedBaseWidth,
         isHighlighter: widget.isHighlighter,
-        points: [
-          InkSample(
-            offset: event.localPosition,
-            pressure: _normalizedPressure(event),
-          ),
-        ],
+        points: [_toNormalized(event)],
       );
     });
   }
@@ -94,12 +118,7 @@ class _StylusInkOverlayState extends State<StylusInkOverlay> {
   void _onPointerMove(PointerMoveEvent event) {
     if (event.pointer != _activePointerId || _activeStroke == null) return;
     setState(() {
-      _activeStroke!.points.add(
-        InkSample(
-          offset: event.localPosition,
-          pressure: _normalizedPressure(event),
-        ),
-      );
+      _activeStroke!.points.add(_toNormalized(event));
     });
   }
 
@@ -117,20 +136,24 @@ class _StylusInkOverlayState extends State<StylusInkOverlay> {
 
   @override
   Widget build(BuildContext context) {
-    final painter = CustomPaint(
-      painter: _VectorInkPainter(
-        strokes: widget.strokes,
-        activeStroke: _activeStroke,
+    final painter = RepaintBoundary(
+      child: CustomPaint(
+        size: widget.pageSize,
+        painter: _PageVectorInkPainter(
+          strokes: widget.strokes,
+          activeStroke: _activeStroke,
+        ),
       ),
-      size: Size.infinite,
     );
 
-    if (!widget.enabled) {
+    if (!widget.inkEnabled) {
       return IgnorePointer(child: painter);
     }
 
     return Listener(
-      behavior: HitTestBehavior.translucent,
+      behavior: widget.stylusOnlyPalmRejection
+          ? HitTestBehavior.translucent
+          : HitTestBehavior.opaque,
       onPointerDown: _onPointerDown,
       onPointerMove: _onPointerMove,
       onPointerUp: _onPointerEnd,
@@ -140,18 +163,19 @@ class _StylusInkOverlayState extends State<StylusInkOverlay> {
   }
 }
 
-class _VectorInkPainter extends CustomPainter {
-  const _VectorInkPainter({
+class _PageVectorInkPainter extends CustomPainter {
+  const _PageVectorInkPainter({
     required this.strokes,
     required this.activeStroke,
   });
 
-  final List<LiveInkStroke> strokes;
-  final LiveInkStroke? activeStroke;
+  final List<NormalizedInkStroke> strokes;
+  final NormalizedInkStroke? activeStroke;
 
-  void _drawStroke(Canvas canvas, LiveInkStroke stroke) {
-    if (stroke.points.isEmpty) return;
+  void _drawStroke(Canvas canvas, Size size, NormalizedInkStroke stroke) {
+    if (stroke.points.isEmpty || size.width <= 0 || size.height <= 0) return;
 
+    final basePx = (stroke.normalizedWidth * size.width).clamp(0.8, 36.0);
     final paint = Paint()
       ..color = stroke.color
       ..style = PaintingStyle.stroke
@@ -164,44 +188,50 @@ class _VectorInkPainter extends CustomPainter {
     if (stroke.points.length == 1) {
       final pt = stroke.points.first;
       paint.style = PaintingStyle.fill;
-      canvas.drawCircle(pt.offset, stroke.baseWidth * pt.pressure * 0.5, paint);
+      canvas.drawCircle(
+        pt.toPageOffset(size),
+        basePx * pt.pressure * 0.55,
+        paint,
+      );
       return;
     }
 
     if (stroke.isHighlighter) {
-      final path = Path()
-        ..moveTo(stroke.points.first.offset.dx, stroke.points.first.offset.dy);
+      final first = stroke.points.first.toPageOffset(size);
+      final path = Path()..moveTo(first.dx, first.dy);
       for (var i = 1; i < stroke.points.length; i++) {
-        final prev = stroke.points[i - 1].offset;
-        final curr = stroke.points[i].offset;
+        final prev = stroke.points[i - 1].toPageOffset(size);
+        final curr = stroke.points[i].toPageOffset(size);
         final mid = Offset((prev.dx + curr.dx) / 2, (prev.dy + curr.dy) / 2);
         path.quadraticBezierTo(prev.dx, prev.dy, mid.dx, mid.dy);
       }
-      paint.strokeWidth = stroke.baseWidth * 4.2;
+      final last = stroke.points.last.toPageOffset(size);
+      path.lineTo(last.dx, last.dy);
+      paint.strokeWidth = basePx * 4.2;
       canvas.drawPath(path, paint);
       return;
     }
 
-    // Variable-width pressure-responsive smooth fountain pen segments.
     for (var i = 1; i < stroke.points.length; i++) {
       final p0 = stroke.points[i - 1];
       final p1 = stroke.points[i];
       final avgPressure = (p0.pressure + p1.pressure) * 0.5;
-      paint.strokeWidth = (stroke.baseWidth * (0.45 + avgPressure * 0.95));
-      canvas.drawLine(p0.offset, p1.offset, paint);
+      paint.strokeWidth = basePx * (0.45 + avgPressure * 0.95);
+      canvas.drawLine(p0.toPageOffset(size), p1.toPageOffset(size), paint);
     }
   }
 
   @override
   void paint(Canvas canvas, Size size) {
+    canvas.clipRect(Offset.zero & size);
     for (final s in strokes) {
-      _drawStroke(canvas, s);
+      _drawStroke(canvas, size, s);
     }
     if (activeStroke != null) {
-      _drawStroke(canvas, activeStroke!);
+      _drawStroke(canvas, size, activeStroke!);
     }
   }
 
   @override
-  bool shouldRepaint(covariant _VectorInkPainter oldDelegate) => true;
+  bool shouldRepaint(covariant _PageVectorInkPainter oldDelegate) => true;
 }
