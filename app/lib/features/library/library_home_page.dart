@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/platform_profile.dart';
 import '../../core/rust_bridge.dart';
 import '../../theme/paper_presets.dart';
 import '../../theme/prussian_blossom_theme.dart';
@@ -145,6 +146,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   @override
   Widget build(BuildContext context) {
     final p = context.rose;
+    final profile = RoseDeviceProfile.current();
     final textTheme = Theme.of(context).textTheme;
     final isCompactWidth = MediaQuery.sizeOf(context).width < 720;
     final effectiveSidebarOpen = _sidebarOpen && !isCompactWidth;
@@ -417,6 +419,7 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
                                 return _MacDocListRow(
                                   doc: doc,
                                   sizeLabel: _formatSize(doc.fileSizeBytes),
+                                  relyOnHover: profile.relyOnHover,
                                   onTap: () => _openReader(doc),
                                   onToggleKind: () {
                                     setState(() {
@@ -625,6 +628,7 @@ class _MacDocListRow extends StatefulWidget {
   const _MacDocListRow({
     required this.doc,
     required this.sizeLabel,
+    required this.relyOnHover,
     required this.onTap,
     required this.onToggleKind,
     required this.onRemove,
@@ -632,6 +636,7 @@ class _MacDocListRow extends StatefulWidget {
 
   final LibraryDocEntry doc;
   final String sizeLabel;
+  final bool relyOnHover;
   final VoidCallback onTap;
   final VoidCallback onToggleKind;
   final VoidCallback onRemove;
@@ -696,7 +701,7 @@ class _MacDocListRowState extends State<_MacDocListRow> {
                 ),
                 AnimatedOpacity(
                   duration: MacMotion.micro,
-                  opacity: _hovered ? 1.0 : 0.0,
+                  opacity: (!widget.relyOnHover || _hovered) ? 1.0 : 0.0,
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [

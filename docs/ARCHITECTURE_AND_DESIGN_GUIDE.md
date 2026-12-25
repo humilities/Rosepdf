@@ -105,6 +105,8 @@ flowchart TB
 
 ## 4. UI 美学与设计语言规范（承接 `humilities/themes`）
 
+> 完整交互规范、毛玻璃与弹簧微动效参数、以及 **Windows 桌面端 vs. OPPO Pad 5 平板端生态分治明细** 详见专项文档：**[`docs/UI_DESIGN_SPEC.md`](./UI_DESIGN_SPEC.md)**。
+
 RosePDF 的界面设计严格遵循你的个人旗舰设计范式 **Prussian Blossom（普鲁士蓝晒 · 画境留白）**，并针对长时阅读场景融合了 **Newsprint Editorial** 的纸张色温与 **Prism Glass** 的“外框轻透、纸面平静”理念。
 
 ### 4.1 美学红线（不可违背）

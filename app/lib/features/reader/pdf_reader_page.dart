@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
 
+import '../../core/platform_profile.dart';
 import '../../core/rust_bridge.dart';
 import '../../theme/paper_presets.dart';
 import '../../theme/prussian_blossom_theme.dart';
@@ -47,17 +48,20 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
 
+  late final RoseDeviceProfile _profile;
   late PaperTintPreset _paperPreset;
   late bool _isPaperMode;
   bool _showOutline = false;
   bool _splitView = false;
+  double _splitRatio = 0.5;
+  bool _isDraggingSplit = false;
   bool _zenMode = false;
   bool _showSearch = false;
 
   // Ink tool state
   bool _inkMode = false;
   bool _isHighlighter = false;
-  bool _palmRejection = false;
+  late bool _palmRejection;
   RoseSemanticColor _inkSemantic = RoseSemanticColor.ceruleanBlue;
 
   /// Strokes stored per PDF page number in normalized `[0, 1]` coordinates.
@@ -71,6 +75,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   @override
   void initState() {
     super.initState();
+    _profile = RoseDeviceProfile.current();
+    _palmRejection = _profile.defaultPalmRejection;
     _paperPreset = widget.initialPreset;
     _isPaperMode = widget.entry.isPaper;
     _textSearcher = PdfTextSearcher(_primaryController)
@@ -99,9 +105,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     });
   }
 
-  void _fitWidth(PdfViewerController controller) {
+  void _fitWidth(
+    PdfViewerController controller, {
+    Duration duration = const Duration(milliseconds: 180),
+  }) {
     if (!controller.isReady) return;
-    controller.setZoom(controller.centerPosition, controller.coverScale);
+    controller.setZoom(
+      controller.centerPosition,
+      controller.coverScale,
+      duration: duration,
+    );
   }
 
   void _zoomBy(PdfViewerController controller, double factor) {
@@ -323,10 +336,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           },
           onViewSizeChanged: (viewSize, oldViewSize, ctrl) {
             if (oldViewSize != null &&
-                (viewSize.width - oldViewSize.width).abs() > 2.0) {
+                (viewSize.width - oldViewSize.width).abs() > 1.0) {
               Future.microtask(() {
                 if (mounted && ctrl.isReady) {
-                  ctrl.setZoom(ctrl.centerPosition, ctrl.coverScale);
+                  ctrl.setZoom(
+                    ctrl.centerPosition,
+                    ctrl.coverScale,
+                    duration: _isDraggingSplit
+                        ? Duration.zero
+                        : const Duration(milliseconds: 140),
+                  );
                 }
               });
             }
@@ -436,11 +455,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           backgroundColor: p.background,
           body: Column(
             children: [
-              // Animated macOS unified compact 44px header
+              // Animated macOS unified compact header (44px Desktop / 52px Tablet)
               AnimatedContainer(
                 duration: MacMotion.panel,
                 curve: MacMotion.spring,
-                height: _zenMode ? 0 : 44,
+                height: _zenMode ? 0 : _profile.headerHeight,
                 clipBehavior: Clip.hardEdge,
                 decoration: BoxDecoration(
                   color: p.sidebar,
@@ -460,12 +479,14 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                         MacIconButton(
                           icon: Icons.arrow_back_rounded,
                           tooltip: '返回书库',
+                          size: _profile.iconButtonSize,
                           onPressed: () => Navigator.of(context).pop(),
                         ),
                         MacIconButton(
                           icon: Icons.toc_rounded,
-                          tooltip: '目录 (Ctrl+B)',
+                          tooltip: _profile.tooltip('目录', 'Ctrl+B'),
                           active: _showOutline,
+                          size: _profile.iconButtonSize,
                           onPressed: _toggleOutline,
                         ),
                         const SizedBox(width: 8),
@@ -506,12 +527,14 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                         // Compact zoom controls
                         MacIconButton(
                           icon: Icons.remove_rounded,
-                          tooltip: '缩小 (Ctrl+-)',
+                          tooltip: _profile.tooltip('缩小', 'Ctrl+-'),
+                          size: _profile.iconButtonSize,
                           onPressed: () => _zoomBy(_primaryController, 0.85),
                         ),
                         MacIconButton(
                           icon: Icons.fit_screen_outlined,
-                          tooltip: '适应宽度 (Ctrl+0)',
+                          tooltip: _profile.tooltip('适应宽度', 'Ctrl+0'),
+                          size: _profile.iconButtonSize,
                           onPressed: () {
                             _fitWidth(_primaryController);
                             if (_splitView) _fitWidth(_secondaryController);
@@ -519,7 +542,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                         ),
                         MacIconButton(
                           icon: Icons.add_rounded,
-                          tooltip: '放大 (Ctrl+=)',
+                          tooltip: _profile.tooltip('放大', 'Ctrl+='),
+                          size: _profile.iconButtonSize,
                           onPressed: () => _zoomBy(_primaryController, 1.18),
                         ),
                         Container(
@@ -621,29 +645,34 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
                         MacIconButton(
                           icon: Icons.search_rounded,
-                          tooltip: '全文搜索 (Ctrl+F)',
+                          tooltip: _profile.tooltip('全文搜索', 'Ctrl+F'),
                           active: _showSearch,
+                          size: _profile.iconButtonSize,
                           onPressed: _showSearch ? _closeSearch : _openSearch,
                         ),
                         MacIconButton(
                           icon: Icons.vertical_split_outlined,
-                          tooltip: '同文档分屏 (Ctrl+\\)',
+                          tooltip: _profile.tooltip('同文档分屏', 'Ctrl+\\'),
                           active: _splitView,
+                          size: _profile.iconButtonSize,
                           onPressed: _toggleSplitView,
                         ),
                         MacIconButton(
                           icon: Icons.link_rounded,
                           tooltip: '复制 Obsidian 回链',
+                          size: _profile.iconButtonSize,
                           onPressed: _copyObsidianDeepLink,
                         ),
                         MacIconButton(
                           icon: Icons.keyboard_command_key_rounded,
-                          tooltip: '命令面板 / 跳页 (Ctrl+K)',
+                          tooltip: _profile.tooltip('命令面板 / 跳页', 'Ctrl+K'),
+                          size: _profile.iconButtonSize,
                           onPressed: _openCommandPalette,
                         ),
                         MacIconButton(
                           icon: Icons.fullscreen_rounded,
                           tooltip: '专注模式',
+                          size: _profile.iconButtonSize,
                           onPressed: () => setState(() => _zenMode = true),
                         ),
                         MacIconButton(
@@ -651,6 +680,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                               ? Icons.wb_sunny_outlined
                               : Icons.nights_stay_outlined,
                           tooltip: widget.isDark ? '浅色 · 宣纸' : '深色 · 蓝晒',
+                          size: _profile.iconButtonSize,
                           onPressed: widget.onToggleDark,
                         ),
                       ],
@@ -709,24 +739,69 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                     Expanded(
                       child: Stack(
                         children: [
-                          Row(
-                            children: [
-                              Expanded(
-                                child: _buildPdfPane(
+                          LayoutBuilder(
+                            builder: (context, constraints) {
+                              if (!_splitView) {
+                                return _buildPdfPane(
                                   _primaryController,
                                   isPrimary: true,
-                                ),
-                              ),
-                              if (_splitView) ...[
-                                Container(width: 1, color: p.border),
-                                Expanded(
-                                  child: _buildPdfPane(
-                                    _secondaryController,
-                                    isPrimary: false,
+                                );
+                              }
+                              final dividerW = _profile.splitDividerHitWidth;
+                              final usableW =
+                                  (constraints.maxWidth - dividerW).clamp(
+                                200.0,
+                                double.infinity,
+                              );
+                              final leftW = usableW * _splitRatio;
+                              final rightW = usableW - leftW;
+                              return Row(
+                                children: [
+                                  SizedBox(
+                                    width: leftW,
+                                    height: constraints.maxHeight,
+                                    child: _buildPdfPane(
+                                      _primaryController,
+                                      isPrimary: true,
+                                    ),
                                   ),
-                                ),
-                              ],
-                            ],
+                                  _ResizableSplitDivider(
+                                    hitWidth: dividerW,
+                                    alwaysShowHandle: !_profile.relyOnHover,
+                                    onDragStart: () => setState(
+                                      () => _isDraggingSplit = true,
+                                    ),
+                                    onDragDelta: (dx) {
+                                      setState(() {
+                                        _splitRatio =
+                                            ((leftW + dx) / usableW).clamp(
+                                          0.25,
+                                          0.75,
+                                        );
+                                      });
+                                    },
+                                    onDragEnd: () {
+                                      setState(() => _isDraggingSplit = false);
+                                      _fitWidth(_primaryController);
+                                      _fitWidth(_secondaryController);
+                                    },
+                                    onDoubleTapReset: () {
+                                      MacMotion.hapticTick();
+                                      setState(() => _splitRatio = 0.5);
+                                      _scheduleRefit();
+                                    },
+                                  ),
+                                  SizedBox(
+                                    width: rightW,
+                                    height: constraints.maxHeight,
+                                    child: _buildPdfPane(
+                                      _secondaryController,
+                                      isPrimary: false,
+                                    ),
+                                  ),
+                                ],
+                              );
+                            },
                           ),
 
                           // Frosted macOS floating in-PDF search bar (Ctrl+F)
@@ -1006,6 +1081,99 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                 ),
               ),
             ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Draggable macOS-style split sash with live width feedback and double-tap 50/50 reset.
+class _ResizableSplitDivider extends StatefulWidget {
+  const _ResizableSplitDivider({
+    required this.hitWidth,
+    required this.alwaysShowHandle,
+    required this.onDragStart,
+    required this.onDragDelta,
+    required this.onDragEnd,
+    required this.onDoubleTapReset,
+  });
+
+  final double hitWidth;
+  final bool alwaysShowHandle;
+  final VoidCallback onDragStart;
+  final ValueChanged<double> onDragDelta;
+  final VoidCallback onDragEnd;
+  final VoidCallback onDoubleTapReset;
+
+  @override
+  State<_ResizableSplitDivider> createState() => _ResizableSplitDividerState();
+}
+
+class _ResizableSplitDividerState extends State<_ResizableSplitDivider> {
+  bool _hovered = false;
+  bool _dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.rose;
+    final active = _hovered || _dragging;
+    final showGrip = active || widget.alwaysShowHandle;
+
+    return Tooltip(
+      message: '左右拖动调节分屏比例 · 双击还原 50/50',
+      waitDuration: const Duration(milliseconds: 600),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.resizeColumn,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onDoubleTap: widget.onDoubleTapReset,
+          onHorizontalDragStart: (_) {
+            setState(() => _dragging = true);
+            widget.onDragStart();
+          },
+          onHorizontalDragUpdate: (details) =>
+              widget.onDragDelta(details.delta.dx),
+          onHorizontalDragEnd: (_) {
+            setState(() => _dragging = false);
+            widget.onDragEnd();
+          },
+          onHorizontalDragCancel: () {
+            setState(() => _dragging = false);
+            widget.onDragEnd();
+          },
+          child: SizedBox(
+            width: widget.hitWidth,
+            height: double.infinity,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                AnimatedContainer(
+                  duration: MacMotion.micro,
+                  width: active ? 2.0 : 1.0,
+                  height: double.infinity,
+                  color: active ? p.primary.withValues(alpha: 0.72) : p.border,
+                ),
+                AnimatedOpacity(
+                  duration: MacMotion.micro,
+                  opacity: showGrip ? 1.0 : 0.0,
+                  child: AnimatedContainer(
+                    duration: MacMotion.micro,
+                    curve: MacMotion.spring,
+                    width: active ? 4.5 : 3.5,
+                    height: _dragging ? 44 : 32,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? p.primary
+                          : p.mutedForeground.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

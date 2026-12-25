@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:rosepdf/core/platform_profile.dart';
 import 'package:rosepdf/core/rust_bridge.dart';
 import 'package:rosepdf/features/ink/stylus_ink_overlay.dart';
 import 'package:rosepdf/features/reader/command_palette.dart';
@@ -33,6 +34,20 @@ void main() {
     expect(PaperTintPreset.ricePaper.isDark, isFalse);
     expect(PaperTintPreset.nightCyanotype.isDark, isTrue);
     expect(PaperTintPreset.warmLamplight.isDark, isTrue);
+  });
+
+  test('Desktop and Tablet profiles cleanly separate input & touch ergonomics', () {
+    expect(RoseDeviceProfile.desktop.defaultPalmRejection, isFalse);
+    expect(RoseDeviceProfile.desktop.relyOnHover, isTrue);
+    expect(RoseDeviceProfile.desktop.headerHeight, 44.0);
+
+    expect(RoseDeviceProfile.tablet.defaultPalmRejection, isTrue);
+    expect(RoseDeviceProfile.tablet.relyOnHover, isFalse);
+    expect(RoseDeviceProfile.tablet.headerHeight, greaterThan(44.0));
+    expect(
+      RoseDeviceProfile.tablet.splitDividerHitWidth,
+      greaterThan(RoseDeviceProfile.desktop.splitDividerHitWidth),
+    );
   });
 
   testWidgets('Minimalist LibraryHomePage renders and toggles day/night', (

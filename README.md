@@ -71,7 +71,8 @@ cd .. && .\scripts\build_windows.ps1 -Mode release
 
 ## 文档导航
 
-- 完整产品调研、技术选型、UI 设计规范、子系统架构与路线图见：**[架构与设计指导文档 (`docs/ARCHITECTURE_AND_DESIGN_GUIDE.md`)](./docs/ARCHITECTURE_AND_DESIGN_GUIDE.md)**
+- **[UI 与交互设计规范 (`docs/UI_DESIGN_SPEC.md`)](./docs/UI_DESIGN_SPEC.md)** — 极简 Prussian Blossom 视觉体系、macOS 质感微动效、以及 Windows 桌面 vs. OPPO Pad 5 平板双生态分治规范
+- **[架构与设计指导文档 (`docs/ARCHITECTURE_AND_DESIGN_GUIDE.md`)](./docs/ARCHITECTURE_AND_DESIGN_GUIDE.md)** — 付费 PDF 阅读器市场调研、四层混合架构、手写笔与 Zotero/Obsidian 闭环路线图
 
 ---
 
