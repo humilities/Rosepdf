@@ -140,6 +140,14 @@ impl RoseStore {
         Ok(out)
     }
 
+    pub fn tombstone_annotation(&self, id: &str, updated_at_ms: i64) -> RoseResult<()> {
+        self.conn.execute(
+            "UPDATE annotations SET deleted = 1, updated_at_ms = ?2 WHERE id = ?1 AND ?2 >= updated_at_ms",
+            params![id, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
     /// Last-Write-Wins merge for vector ink strokes.
     pub fn merge_ink_stroke(&self, stroke: &InkStroke) -> RoseResult<bool> {
         let json = serde_json::to_string(stroke)?;

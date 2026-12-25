@@ -37,6 +37,17 @@ typedef _TwoStrI64Dart = ffi.Pointer<Utf8> Function(
   int,
 );
 
+typedef _ThreeStrNative = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+typedef _ThreeStrDart = ffi.Pointer<Utf8> Function(
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+  ffi.Pointer<Utf8>,
+);
+
 typedef _ClearPageInkNative = ffi.Pointer<Utf8> Function(
   ffi.Pointer<Utf8>,
   ffi.Pointer<Utf8>,
@@ -108,6 +119,26 @@ class RoseCoreBridge {
             .lookup<ffi.NativeFunction<_ClearPageInkNative>>(
               'rose_db_clear_page_ink',
             )
+            .asFunction(),
+        _dbSaveAnnotation = lib
+            .lookup<ffi.NativeFunction<_TwoStrNative>>(
+              'rose_db_save_annotation',
+            )
+            .asFunction(),
+        _dbListAnnotations = lib
+            .lookup<ffi.NativeFunction<_TwoStrNative>>(
+              'rose_db_list_annotations',
+            )
+            .asFunction(),
+        _dbDeleteAnnotation = lib
+            .lookup<ffi.NativeFunction<_TwoStrI64Native>>(
+              'rose_db_delete_annotation',
+            )
+            .asFunction(),
+        _mergeObsidianNote = lib
+            .lookup<ffi.NativeFunction<_ThreeStrNative>>(
+              'rose_merge_obsidian_note',
+            )
             .asFunction();
 
   final _FreeStringDart _freeString;
@@ -120,6 +151,10 @@ class RoseCoreBridge {
   final _TwoStrDart _dbListInkStrokes;
   final _TwoStrI64Dart _dbDeleteInkStroke;
   final _ClearPageInkDart _dbClearPageInk;
+  final _TwoStrDart _dbSaveAnnotation;
+  final _TwoStrDart _dbListAnnotations;
+  final _TwoStrI64Dart _dbDeleteAnnotation;
+  final _ThreeStrDart _mergeObsidianNote;
 
   static RoseCoreBridge? _instance;
   static String? _cachedDbPath;
@@ -279,6 +314,70 @@ class RoseCoreBridge {
     } finally {
       calloc.free(cDb);
       calloc.free(cDoc);
+    }
+  }
+
+  bool saveAnnotation(String dbPath, Map<String, dynamic> annotJson) {
+    final cDb = dbPath.toNativeUtf8();
+    final cAnnot = jsonEncode(annotJson).toNativeUtf8();
+    try {
+      final envelope = _consumeJson(_dbSaveAnnotation(cDb, cAnnot));
+      return envelope['ok'] == true;
+    } finally {
+      calloc.free(cDb);
+      calloc.free(cAnnot);
+    }
+  }
+
+  List<Map<String, dynamic>> listAnnotations(String dbPath, String docId) {
+    final cDb = dbPath.toNativeUtf8();
+    final cDoc = docId.toNativeUtf8();
+    try {
+      final envelope = _consumeJson(_dbListAnnotations(cDb, cDoc));
+      if (envelope['ok'] == true && envelope['data'] is List) {
+        return (envelope['data'] as List)
+            .whereType<Map<String, dynamic>>()
+            .toList();
+      }
+      return const [];
+    } finally {
+      calloc.free(cDb);
+      calloc.free(cDoc);
+    }
+  }
+
+  bool deleteAnnotation(String dbPath, String annotId, int updatedAtMs) {
+    final cDb = dbPath.toNativeUtf8();
+    final cId = annotId.toNativeUtf8();
+    try {
+      final envelope =
+          _consumeJson(_dbDeleteAnnotation(cDb, cId, updatedAtMs));
+      return envelope['ok'] == true;
+    } finally {
+      calloc.free(cDb);
+      calloc.free(cId);
+    }
+  }
+
+  String? mergeObsidianNote({
+    String? existingMarkdown,
+    required Map<String, dynamic> docJson,
+    required List<Map<String, dynamic>> annotationsJson,
+  }) {
+    final cExisting = existingMarkdown?.toNativeUtf8() ?? ffi.nullptr;
+    final cDoc = jsonEncode(docJson).toNativeUtf8();
+    final cAnnots = jsonEncode(annotationsJson).toNativeUtf8();
+    try {
+      final envelope =
+          _consumeJson(_mergeObsidianNote(cExisting, cDoc, cAnnots));
+      if (envelope['ok'] == true && envelope['data'] is String) {
+        return envelope['data'] as String;
+      }
+      return null;
+    } finally {
+      if (cExisting != ffi.nullptr) calloc.free(cExisting);
+      calloc.free(cDoc);
+      calloc.free(cAnnots);
     }
   }
 

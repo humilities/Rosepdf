@@ -1,3 +1,6 @@
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:pdfrx/pdfrx.dart';
@@ -9,13 +12,16 @@ import '../../theme/prussian_blossom_theme.dart';
 import '../../widgets/mac_motion.dart';
 import '../ink/stylus_ink_overlay.dart';
 import '../library/library_home_page.dart';
+import 'annotation_model.dart';
 import 'command_palette.dart';
+import 'notes_sidebar.dart';
 import 'paper_tint_filter.dart';
 
 /// macOS-tactile & OPPO Pad 5 120Hz PDFium Reading Sanctuary.
 ///
-/// Features smooth spring panels, frosted HUD bars, `Ctrl+F` in-PDF full-text
-/// search, `Ctrl+K` command palette, auto-refit split view, and page-anchored ink.
+/// Features HiDPI Retina rendering, symmetric 2-up spread, draggable split view,
+/// semantic text highlights + Notes drawer, Obsidian lossless Markdown export,
+/// in-place reference/link preview, `Ctrl+F` search, `Ctrl+K` palette, and ink.
 class PdfReaderPage extends StatefulWidget {
   const PdfReaderPage({
     super.key,
@@ -54,7 +60,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   late PaperTintPreset _paperPreset;
   late bool _isPaperMode;
   bool _twoPageSpread = false;
+  bool _spreadCoverPage = false;
   bool _showOutline = false;
+  bool _showNotes = false;
   bool _splitView = false;
   double _splitRatio = 0.5;
   bool _isDraggingSplit = false;
@@ -71,6 +79,16 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   final Map<int, List<NormalizedInkStroke>> _strokesByPage = {};
   final List<int> _undoPageStack = [];
 
+  /// Text highlight annotations persisted in Rust SQLite.
+  final List<RoseAnnotation> _annotations = [];
+  PdfTextSelection? _activeSelection;
+  bool _hasSelectedText = false;
+  static int _annotCounter = 0;
+
+  /// In-place floating preview for internal PDF links (`[12]`, `Fig. 3`, etc.).
+  PdfDocument? _loadedDocument;
+  PdfDest? _previewDest;
+
   List<PdfOutlineNode> _outline = const [];
   late int _currentPage;
   late int _totalPages;
@@ -86,30 +104,36 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     _totalPages = widget.entry.pageCount;
     _textSearcher = PdfTextSearcher(_primaryController)
       ..addListener(_onSearchUpdated);
-    _loadPersistedInk();
+    _loadPersistedData();
   }
 
-  void _loadPersistedInk() {
+  void _loadPersistedData() {
     final rust = widget.rust;
     final dbPath = widget.dbPath;
     if (rust == null || dbPath == null) return;
-    final rows = rust.listInkStrokes(dbPath, widget.entry.docId);
-    for (final row in rows) {
+
+    final inkRows = rust.listInkStrokes(dbPath, widget.entry.docId);
+    for (final row in inkRows) {
       final stroke = NormalizedInkStroke.fromRustJson(row);
       _strokesByPage.putIfAbsent(stroke.pageNumber, () => []).add(stroke);
       _undoPageStack.add(stroke.pageNumber);
     }
+
+    final annotRows = rust.listAnnotations(dbPath, widget.entry.docId);
+    _annotations
+      ..clear()
+      ..addAll(annotRows.map(RoseAnnotation.fromRustJson));
   }
 
-  void _notifyDocState() {
-    widget.onDocumentUpdated?.call(
-      widget.entry.copyWith(
+  LibraryDocEntry _currentDocSnapshot() => widget.entry.copyWith(
         isPaper: _isPaperMode,
         pageCount: _totalPages,
         currentPage: _currentPage,
         lastOpenedMs: DateTime.now().millisecondsSinceEpoch,
-      ),
-    );
+      );
+
+  void _notifyDocState() {
+    widget.onDocumentUpdated?.call(_currentDocSnapshot());
   }
 
   @override
@@ -129,6 +153,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     final outline = await doc.loadOutline();
     if (!mounted) return;
     setState(() {
+      _loadedDocument = doc;
       _outline = outline;
       _totalPages = doc.pages.length;
     });
@@ -187,6 +212,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     _scheduleRefit();
   }
 
+  void _toggleNotes() {
+    setState(() => _showNotes = !_showNotes);
+    _scheduleRefit();
+  }
+
   void _openSearch() {
     setState(() {
       _showSearch = true;
@@ -211,6 +241,217 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     _textSearcher.goToMatchOfIndex(next);
   }
 
+  Future<void> _highlightCurrentSelection(
+    RoseSemanticColor semantic, {
+    bool askComment = false,
+  }) async {
+    final sel = _activeSelection;
+    final doc = _loadedDocument;
+    if (sel == null || !sel.hasSelectedText || doc == null) return;
+
+    final ranges = await sel.getSelectedTextRanges();
+    final quoted = (await sel.getSelectedText()).trim();
+    if (ranges.isEmpty || quoted.isEmpty) return;
+
+    String? comment;
+    if (askComment && mounted) {
+      comment = await _promptNoteDialog(initial: '');
+      if (comment == null) return;
+    }
+
+    final firstRange = ranges.first;
+    final pageNumber = firstRange.pageNumber;
+    final pageIndex = (pageNumber - 1).clamp(0, doc.pages.length - 1);
+    final page = doc.pages[pageIndex];
+
+    final pdfRects = firstRange.pageText.fragments.isEmpty
+        ? [firstRange.bounds]
+        : firstRange
+            .enumerateFragmentBoundingRects()
+            .map((f) => f.bounds)
+            .toList();
+
+    final normalizedRects = pdfRects.map((pr) {
+      final r = pr.toRect(page: page, scaledPageSize: const Size(1.0, 1.0));
+      return RoseNormalizedRect(
+        x: r.left.clamp(0.0, 1.0),
+        y: r.top.clamp(0.0, 1.0),
+        w: r.width.clamp(0.0, 1.0),
+        h: r.height.clamp(0.0, 1.0),
+      );
+    }).toList();
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _annotCounter += 1;
+    final annot = RoseAnnotation(
+      id: 'hl_${now}_$_annotCounter',
+      docId: widget.entry.docId,
+      page: pageNumber,
+      color: semantic,
+      rects: normalizedRects,
+      quotedText: quoted.replaceAll(RegExp(r'\s+'), ' '),
+      comment: (comment != null && comment.trim().isNotEmpty)
+          ? comment.trim()
+          : null,
+      updatedAtMs: now,
+    );
+
+    setState(() {
+      _annotations.add(annot);
+      _annotations.sort((a, b) {
+        final pCmp = a.page.compareTo(b.page);
+        return pCmp != 0 ? pCmp : a.updatedAtMs.compareTo(b.updatedAtMs);
+      });
+      _hasSelectedText = false;
+    });
+
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.saveAnnotation(widget.dbPath!, annot.toRustJson());
+    }
+    if (sel is PdfTextSelectionDelegate) {
+      await sel.clearTextSelection();
+    }
+    _primaryController.invalidate();
+    if (_splitView) _secondaryController.invalidate();
+  }
+
+  Future<String?> _promptNoteDialog({required String initial}) {
+    final controller = TextEditingController(text: initial);
+    final p = context.rose;
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.cardStrong,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: p.border),
+        ),
+        title: Text(
+          '批注笔记',
+          style: Theme.of(ctx).textTheme.titleMedium,
+        ),
+        content: SizedBox(
+          width: 360,
+          child: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLines: 4,
+            style: Theme.of(ctx).textTheme.bodyMedium,
+            decoration: InputDecoration(
+              hintText: '写下你的思考、推导或 Obsidian [[双链]]...',
+              hintStyle: Theme.of(ctx).textTheme.bodySmall,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(8),
+                borderSide: BorderSide(color: p.border),
+              ),
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: p.primary,
+              foregroundColor: p.primaryForeground,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(controller.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _editAnnotationComment(RoseAnnotation annot) async {
+    final text = await _promptNoteDialog(initial: annot.comment ?? '');
+    if (text == null || !mounted) return;
+    final updated = annot.copyWith(
+      comment: text.trim().isEmpty ? null : text.trim(),
+      updatedAtMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    setState(() {
+      final idx = _annotations.indexWhere((a) => a.id == annot.id);
+      if (idx >= 0) _annotations[idx] = updated;
+    });
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.saveAnnotation(widget.dbPath!, updated.toRustJson());
+    }
+  }
+
+  void _deleteAnnotation(RoseAnnotation annot) {
+    setState(() {
+      _annotations.removeWhere((a) => a.id == annot.id);
+    });
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.deleteAnnotation(
+        widget.dbPath!,
+        annot.id,
+        DateTime.now().millisecondsSinceEpoch,
+      );
+    }
+    _primaryController.invalidate();
+    if (_splitView) _secondaryController.invalidate();
+  }
+
+  String _generateObsidianMarkdown({String? existing}) {
+    final docJson = _currentDocSnapshot().toRustJson(_paperPreset);
+    final annotsJson = _annotations.map((a) => a.toRustJson()).toList();
+    final merged = widget.rust?.mergeObsidianNote(
+      existingMarkdown: existing,
+      docJson: docJson,
+      annotationsJson: annotsJson,
+    );
+    if (merged != null) return merged;
+
+    final buf = StringBuffer('# ${widget.entry.title}\n\n');
+    for (final a in _annotations) {
+      buf.writeln('> [!${a.color.obsidianCallout}] ${a.color.label} · p.${a.page}');
+      if (a.quotedText != null) buf.writeln('> ${a.quotedText}');
+      if (a.comment != null) buf.writeln('>\n> *${a.comment}*');
+      buf.writeln();
+    }
+    return buf.toString();
+  }
+
+  void _copyObsidianMarkdown() {
+    final md = _generateObsidianMarkdown();
+    Clipboard.setData(ClipboardData(text: md));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        width: 340,
+        content: Text('已复制 Obsidian 笔记（共 ${_annotations.length} 条摘录）'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  Future<void> _exportObsidianFile() async {
+    final safeName =
+        widget.entry.title.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+    final md = _generateObsidianMarkdown();
+    final savedUri = await FilePicker.saveFile(
+      dialogTitle: '导出 Obsidian Markdown 笔记',
+      fileName: '$safeName.md',
+      bytes: Uint8List.fromList(utf8.encode(md)),
+      mimeType: 'text/markdown',
+      windowsOptions: const WindowsOptions(saveExtensions: ['md']),
+    );
+    if (savedUri == null || !mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        width: 360,
+        content: Text('已导出 Obsidian 笔记：${savedUri.pathSegments.last}'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
   void _copyObsidianDeepLink() {
     final uri = widget.rust?.buildDeepLink(widget.entry.docId, _currentPage) ??
         'rosepdf://open?doc=${widget.entry.docId}&page=$_currentPage';
@@ -224,6 +465,30 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         duration: const Duration(seconds: 2),
       ),
     );
+  }
+
+  void _paintHighlights(Canvas canvas, Rect pageRect, PdfPage page) {
+    final brightness = Theme.of(context).brightness;
+    final isDarkPaper = _paperPreset.isDark;
+    for (final annot in _annotations) {
+      if (annot.page != page.pageNumber) continue;
+      final paint = Paint()
+        ..color = annot.color.highlightFor(brightness)
+        ..style = PaintingStyle.fill
+        ..blendMode = isDarkPaper ? BlendMode.srcOver : BlendMode.multiply;
+      for (final nr in annot.rects) {
+        final drawRect = Rect.fromLTWH(
+          pageRect.left + nr.x * pageRect.width,
+          pageRect.top + nr.y * pageRect.height,
+          nr.w * pageRect.width,
+          nr.h * pageRect.height,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(drawRect, const Radius.circular(2)),
+          paint,
+        );
+      }
+    }
   }
 
   void _openCommandPalette() {
@@ -244,6 +509,19 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           onExecute: _openSearch,
         ),
         PaletteAction(
+          icon: Icons.format_quote_rounded,
+          title: _showNotes ? '收起摘录与批注栏' : '展开摘录与批注栏',
+          shortcut: 'Ctrl+E',
+          keywords: 'notes highlights annotations 批注 摘录 高亮',
+          onExecute: _toggleNotes,
+        ),
+        PaletteAction(
+          icon: Icons.save_alt_rounded,
+          title: '增量导出至 Obsidian .md 笔记',
+          keywords: 'obsidian export markdown 导出 笔记',
+          onExecute: _exportObsidianFile,
+        ),
+        PaletteAction(
           icon: Icons.vertical_split_outlined,
           title: _splitView ? '关闭同文档分屏' : '开启同文档分屏对照',
           shortcut: 'Ctrl+\\',
@@ -252,10 +530,20 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         ),
         PaletteAction(
           icon: Icons.auto_stories_outlined,
-          title: _twoPageSpread ? '切换为单栏连续滚动' : '开启书籍双页对开',
+          title: _twoPageSpread ? '切换为单栏连续滚动' : '开启双页并排阅读',
           keywords: 'spread book facing 双页 对开 书籍',
           onExecute: _toggleTwoPageSpread,
         ),
+        if (_twoPageSpread)
+          PaletteAction(
+            icon: Icons.book_outlined,
+            title: _spreadCoverPage ? '双页：第 1-2 页并排（无左留白）' : '双页：第 1 页单独作为封面',
+            keywords: 'cover spread 封面 单页',
+            onExecute: () {
+              setState(() => _spreadCoverPage = !_spreadCoverPage);
+              _scheduleRefit();
+            },
+          ),
         PaletteAction(
           icon: Icons.toc_rounded,
           title: _showOutline ? '收起目录大纲' : '展开目录大纲',
@@ -272,6 +560,20 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             _fitWidth(_primaryController);
             if (_splitView) _fitWidth(_secondaryController);
           },
+        ),
+        PaletteAction(
+          icon: Icons.zoom_in_rounded,
+          title: '放大页面',
+          shortcut: 'Ctrl+=',
+          keywords: 'zoom in 放大',
+          onExecute: () => _zoomBy(_primaryController, 1.18),
+        ),
+        PaletteAction(
+          icon: Icons.zoom_out_rounded,
+          title: '缩小页面',
+          shortcut: 'Ctrl+-',
+          keywords: 'zoom out 缩小',
+          onExecute: () => _zoomBy(_primaryController, 0.85),
         ),
         PaletteAction(
           icon: Icons.edit_outlined,
@@ -373,9 +675,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     final allowPanZoom = !_inkMode || _palmRejection;
 
     final PdfPageLayoutStrategy layoutStrategy = (_twoPageSpread && !_splitView)
-        ? const FacingPagesLayout(
+        ? FacingPagesLayout(
             margin: 18,
-            coverPage: true,
+            coverPage: _spreadCoverPage,
             fitMode: PdfFitMode.fill,
           )
         : const SequentialPagesLayout(
@@ -394,6 +696,38 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           layoutStrategy: layoutStrategy,
           panEnabled: allowPanZoom,
           scaleEnabled: allowPanZoom,
+          // Retina HiDPI crispness floor (eliminates blurry 9pt IEEE text in 2-up spread!)
+          getPageRenderingScale: (context, page, ctrl, estimatedScale) {
+            final dpr = MediaQuery.devicePixelRatioOf(context);
+            final boosted = (estimatedScale * dpr * 1.35).clamp(2.2, 5.0);
+            final maxSide = page.width > page.height ? page.width : page.height;
+            if (maxSide * boosted > 4200) {
+              return 4200 / maxSide;
+            }
+            return boosted;
+          },
+          textSelectionParams: PdfTextSelectionParams(
+            enabled: !_inkMode,
+            onTextSelectionChange: (selection) {
+              if (!isPrimary) return;
+              final hasText = selection.hasSelectedText;
+              if (hasText != _hasSelectedText || _activeSelection != selection) {
+                setState(() {
+                  _activeSelection = selection;
+                  _hasSelectedText = hasText;
+                });
+              }
+            },
+          ),
+          linkHandlerParams: PdfLinkHandlerParams(
+            linkColor: p.link.withValues(alpha: 0.14),
+            onLinkTap: (link) {
+              if (link.dest != null) {
+                MacMotion.hapticTick();
+                setState(() => _previewDest = link.dest);
+              }
+            },
+          ),
           matchTextColor: const Color(0x66EBD08A),
           activeMatchTextColor: const Color(0x997EC4E2),
           pageImageColorFilter: PaperTintFilter.colorFilterFor(_paperPreset),
@@ -405,6 +739,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             offset: const Offset(0, 4),
           ),
           pagePaintCallbacks: [
+            _paintHighlights,
             if (isPrimary) _textSearcher.pageTextMatchPaintCallback,
           ],
           onViewerReady: (document, ctrl) {
@@ -508,6 +843,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             _openCommandPalette,
         const SingleActivator(LogicalKeyboardKey.keyB, control: true):
             _toggleOutline,
+        const SingleActivator(LogicalKeyboardKey.keyE, control: true):
+            _toggleNotes,
         const SingleActivator(LogicalKeyboardKey.backslash, control: true):
             _toggleSplitView,
         const SingleActivator(LogicalKeyboardKey.digit0, control: true): () {
@@ -519,7 +856,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
         const SingleActivator(LogicalKeyboardKey.minus, control: true): () =>
             _zoomBy(_primaryController, 0.85),
         const SingleActivator(LogicalKeyboardKey.escape): () {
-          if (_showSearch) {
+          if (_previewDest != null) {
+            setState(() => _previewDest = null);
+          } else if (_showSearch) {
             _closeSearch();
           } else if (_zenMode) {
             setState(() => _zenMode = false);
@@ -534,7 +873,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           backgroundColor: p.background,
           body: Column(
             children: [
-              // Animated macOS unified compact header (44px Desktop / 52px Tablet)
+              // Clean uncluttered macOS header (44px Desktop / 52px Tablet)
               AnimatedContainer(
                 duration: MacMotion.panel,
                 curve: MacMotion.spring,
@@ -603,36 +942,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ),
 
-                        // Compact zoom controls
-                        MacIconButton(
-                          icon: Icons.remove_rounded,
-                          tooltip: _profile.tooltip('缩小', 'Ctrl+-'),
-                          size: _profile.iconButtonSize,
-                          onPressed: () => _zoomBy(_primaryController, 0.85),
-                        ),
-                        MacIconButton(
-                          icon: Icons.fit_screen_outlined,
-                          tooltip: _profile.tooltip('适应宽度', 'Ctrl+0'),
-                          size: _profile.iconButtonSize,
-                          onPressed: () {
-                            _fitWidth(_primaryController);
-                            if (_splitView) _fitWidth(_secondaryController);
-                          },
-                        ),
-                        MacIconButton(
-                          icon: Icons.add_rounded,
-                          tooltip: _profile.tooltip('放大', 'Ctrl+='),
-                          size: _profile.iconButtonSize,
-                          onPressed: () => _zoomBy(_primaryController, 1.18),
-                        ),
-                        Container(
-                          width: 1,
-                          height: 15,
-                          margin: const EdgeInsets.symmetric(horizontal: 6),
-                          color: p.border,
-                        ),
-
-                        // Smooth macOS sliding Book / Paper toggle
+                        // Book / Paper sliding toggle
                         MacSlidingToggle(
                           leftLabel: '书籍',
                           rightLabel: '论文',
@@ -643,16 +953,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           },
                         ),
                         const SizedBox(width: 6),
-                        MacIconButton(
-                          icon: Icons.auto_stories_outlined,
-                          tooltip: _twoPageSpread ? '关闭书籍双页对开' : '书籍双页对开',
-                          active: _twoPageSpread,
-                          size: _profile.iconButtonSize,
-                          onPressed: _toggleTwoPageSpread,
-                        ),
-                        const SizedBox(width: 4),
 
-                        // Paper tint swatch popover
+                        // Paper tint swatch
                         PopupMenuButton<PaperTintPreset>(
                           tooltip: '纸面色调',
                           color: p.cardStrong,
@@ -730,12 +1032,28 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           ),
                         ),
 
+                        Container(
+                          width: 1,
+                          height: 15,
+                          margin: const EdgeInsets.symmetric(horizontal: 5),
+                          color: p.border,
+                        ),
+
                         MacIconButton(
-                          icon: Icons.search_rounded,
-                          tooltip: _profile.tooltip('全文搜索', 'Ctrl+F'),
-                          active: _showSearch,
+                          icon: Icons.fit_screen_outlined,
+                          tooltip: _profile.tooltip('适应宽度', 'Ctrl+0'),
                           size: _profile.iconButtonSize,
-                          onPressed: _showSearch ? _closeSearch : _openSearch,
+                          onPressed: () {
+                            _fitWidth(_primaryController);
+                            if (_splitView) _fitWidth(_secondaryController);
+                          },
+                        ),
+                        MacIconButton(
+                          icon: Icons.auto_stories_outlined,
+                          tooltip: _twoPageSpread ? '切回单栏滚动' : '双页并排',
+                          active: _twoPageSpread,
+                          size: _profile.iconButtonSize,
+                          onPressed: _toggleTwoPageSpread,
                         ),
                         MacIconButton(
                           icon: Icons.vertical_split_outlined,
@@ -745,10 +1063,18 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           onPressed: _toggleSplitView,
                         ),
                         MacIconButton(
-                          icon: Icons.link_rounded,
-                          tooltip: '复制 Obsidian 回链',
+                          icon: Icons.search_rounded,
+                          tooltip: _profile.tooltip('全文搜索', 'Ctrl+F'),
+                          active: _showSearch,
                           size: _profile.iconButtonSize,
-                          onPressed: _copyObsidianDeepLink,
+                          onPressed: _showSearch ? _closeSearch : _openSearch,
+                        ),
+                        MacIconButton(
+                          icon: Icons.format_quote_rounded,
+                          tooltip: _profile.tooltip('摘录与批注', 'Ctrl+E'),
+                          active: _showNotes,
+                          size: _profile.iconButtonSize,
+                          onPressed: _toggleNotes,
                         ),
                         MacIconButton(
                           icon: Icons.keyboard_command_key_rounded,
@@ -776,10 +1102,11 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                 ),
               ),
 
-              // Main reading body with smooth spring outline drawer
+              // Main reading body: Outline + Split/Single PDF + Notes Sidebar
               Expanded(
                 child: Row(
                   children: [
+                    // Left Outline Drawer
                     AnimatedContainer(
                       duration: MacMotion.panel,
                       curve: MacMotion.spring,
@@ -823,6 +1150,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                         ),
                       ),
                     ),
+
+                    // Center Reading Sanctuary
                     Expanded(
                       child: Stack(
                         children: [
@@ -891,7 +1220,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             },
                           ),
 
-                          // Frosted macOS floating in-PDF search bar (Ctrl+F)
+                          // Frosted macOS In-PDF Search Bar (Ctrl+F)
                           Positioned(
                             top: 12,
                             right: 16,
@@ -1008,6 +1337,191 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             ),
                           ),
 
+                          // In-place Reference / Figure Floating Preview Card
+                          if (_previewDest != null && _loadedDocument != null)
+                            Positioned(
+                              left: 18,
+                              bottom: 18,
+                              child: SizedBox(
+                                width: 320,
+                                height: 390,
+                                child: MacFrostedSurface(
+                                  borderRadius: BorderRadius.circular(13),
+                                  child: Column(
+                                    children: [
+                                      Padding(
+                                        padding: const EdgeInsets.fromLTRB(
+                                          12,
+                                          8,
+                                          8,
+                                          8,
+                                        ),
+                                        child: Row(
+                                          children: [
+                                            Icon(
+                                              Icons.preview_outlined,
+                                              size: 15,
+                                              color: p.primary,
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              '引用预览 · p.${_previewDest!.pageNumber}',
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall
+                                                  ?.copyWith(
+                                                    color: p.foreground,
+                                                    fontWeight: FontWeight.w500,
+                                                  ),
+                                            ),
+                                            const Spacer(),
+                                            TextButton(
+                                              style: TextButton.styleFrom(
+                                                visualDensity:
+                                                    VisualDensity.compact,
+                                                foregroundColor: p.primary,
+                                              ),
+                                              onPressed: () {
+                                                final dest = _previewDest!;
+                                                setState(
+                                                  () => _previewDest = null,
+                                                );
+                                                _primaryController
+                                                    .goToDest(dest);
+                                              },
+                                              child: const Text('跳转'),
+                                            ),
+                                            MacIconButton(
+                                              icon: Icons.close_rounded,
+                                              tooltip: '关闭预览 (Esc)',
+                                              size: 24,
+                                              iconSize: 14,
+                                              onPressed: () => setState(
+                                                () => _previewDest = null,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      Divider(height: 1, color: p.border),
+                                      Expanded(
+                                        child: Padding(
+                                          padding: const EdgeInsets.all(8),
+                                          child: ClipRRect(
+                                            borderRadius:
+                                                BorderRadius.circular(7),
+                                            child: PdfPageView(
+                                              document: _loadedDocument,
+                                              pageNumber:
+                                                  _previewDest!.pageNumber,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+
+                          // Text Selection Frosted Semantic Highlight Bar
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 20,
+                            child: IgnorePointer(
+                              ignoring: !_hasSelectedText || _inkMode,
+                              child: Center(
+                                child: AnimatedSlide(
+                                  duration: MacMotion.standard,
+                                  curve: MacMotion.spring,
+                                  offset: (_hasSelectedText && !_inkMode)
+                                      ? Offset.zero
+                                      : const Offset(0, 0.5),
+                                  child: AnimatedOpacity(
+                                    duration: MacMotion.micro,
+                                    opacity: (_hasSelectedText && !_inkMode)
+                                        ? 1.0
+                                        : 0.0,
+                                    child: MacFrostedSurface(
+                                      borderRadius: BorderRadius.circular(24),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 10,
+                                        vertical: 6,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          for (final sem
+                                              in RoseSemanticColor.values)
+                                            GestureDetector(
+                                              onTap: () {
+                                                MacMotion.hapticTick();
+                                                _highlightCurrentSelection(sem);
+                                              },
+                                              child: Tooltip(
+                                                message: '高亮 · ${sem.label}',
+                                                child: Container(
+                                                  margin:
+                                                      const EdgeInsets.symmetric(
+                                                    horizontal: 4,
+                                                  ),
+                                                  width: 19,
+                                                  height: 19,
+                                                  decoration: BoxDecoration(
+                                                    color:
+                                                        sem.inkFor(brightness),
+                                                    shape: BoxShape.circle,
+                                                    border: Border.all(
+                                                      color: p.cardStrong,
+                                                      width: 1.5,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          Container(
+                                            width: 1,
+                                            height: 16,
+                                            margin: const EdgeInsets.symmetric(
+                                              horizontal: 6,
+                                            ),
+                                            color: p.border,
+                                          ),
+                                          MacIconButton(
+                                            icon: Icons.edit_note_rounded,
+                                            tooltip: '高亮并添加批注',
+                                            size: 28,
+                                            iconSize: 17,
+                                            onPressed: () =>
+                                                _highlightCurrentSelection(
+                                              RoseSemanticColor.amberGold,
+                                              askComment: true,
+                                            ),
+                                          ),
+                                          MacIconButton(
+                                            icon: Icons.copy_rounded,
+                                            tooltip: '复制选中文字',
+                                            size: 28,
+                                            iconSize: 15,
+                                            onPressed: () async {
+                                              final s = _activeSelection;
+                                              if (s
+                                                  is PdfTextSelectionDelegate) {
+                                                await s.copyTextSelection();
+                                                await s.clearTextSelection();
+                                              }
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+
                           // Zen mode frosted restore pill
                           Positioned(
                             top: 14,
@@ -1051,7 +1565,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             ),
                           ),
 
-                          // Morphing frosted floating pen capsule (macOS HUD + OPPO Pad 5)
+                          // Morphing frosted floating pen capsule
                           Positioned(
                             right: 18,
                             bottom: 18,
@@ -1162,6 +1676,46 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                             ),
                           ),
                         ],
+                      ),
+                    ),
+
+                    // Right Collapsible Notes / Highlights Sidebar
+                    AnimatedContainer(
+                      duration: MacMotion.panel,
+                      curve: MacMotion.spring,
+                      width: (_showNotes && !_zenMode) ? 276 : 0,
+                      decoration: BoxDecoration(
+                        color: p.sidebar,
+                        border: Border(
+                          left: BorderSide(
+                            color: (_showNotes && !_zenMode)
+                                ? p.border
+                                : Colors.transparent,
+                          ),
+                        ),
+                      ),
+                      child: ClipRect(
+                        child: OverflowBox(
+                          alignment: Alignment.topRight,
+                          minWidth: 276,
+                          maxWidth: 276,
+                          child: AnimatedOpacity(
+                            duration: MacMotion.standard,
+                            opacity: (_showNotes && !_zenMode) ? 1.0 : 0.0,
+                            child: ReaderNotesSidebar(
+                              annotations: _annotations,
+                              onJumpToPage: (page) {
+                                if (_primaryController.isReady) {
+                                  _primaryController.goToPage(pageNumber: page);
+                                }
+                              },
+                              onEditComment: _editAnnotationComment,
+                              onDeleteAnnotation: _deleteAnnotation,
+                              onCopyObsidianMarkdown: _copyObsidianMarkdown,
+                              onExportObsidianFile: _exportObsidianFile,
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ],

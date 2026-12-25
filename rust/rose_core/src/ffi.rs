@@ -276,3 +276,63 @@ pub unsafe extern "C" fn rose_db_clear_page_ink(
     })();
     to_c_json(res)
 }
+
+/// Saves or LWW-merges a text highlight / note `AnnotationRecord` JSON in SQLite.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rose_db_save_annotation(
+    db_path_utf8: *const c_char,
+    annot_json_utf8: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<bool, String> {
+        let db_path = unsafe { read_c_str(db_path_utf8)? };
+        let annot_json = unsafe { read_c_str(annot_json_utf8)? };
+        let annot: AnnotationRecord =
+            serde_json::from_str(&annot_json).map_err(|e| format!("invalid annot json: {e}"))?;
+        let store = RoseStore::open(db_path).map_err(|e| e.to_string())?;
+        store.merge_annotation(&annot).map_err(|e| e.to_string())
+    })();
+    to_c_json(res)
+}
+
+/// Lists all non-deleted `AnnotationRecord` items for a document.
+///
+/// # Safety
+/// Both arguments must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rose_db_list_annotations(
+    db_path_utf8: *const c_char,
+    doc_id_utf8: *const c_char,
+) -> *mut c_char {
+    let res = (|| -> Result<Vec<AnnotationRecord>, String> {
+        let db_path = unsafe { read_c_str(db_path_utf8)? };
+        let doc_id = unsafe { read_c_str(doc_id_utf8)? };
+        let store = RoseStore::open(db_path).map_err(|e| e.to_string())?;
+        store.list_annotations(&doc_id).map_err(|e| e.to_string())
+    })();
+    to_c_json(res)
+}
+
+/// Tombstones an annotation by ID (sync-safe delete).
+///
+/// # Safety
+/// Both string pointers must be valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rose_db_delete_annotation(
+    db_path_utf8: *const c_char,
+    annot_id_utf8: *const c_char,
+    updated_at_ms: i64,
+) -> *mut c_char {
+    let res = (|| -> Result<bool, String> {
+        let db_path = unsafe { read_c_str(db_path_utf8)? };
+        let annot_id = unsafe { read_c_str(annot_id_utf8)? };
+        let store = RoseStore::open(db_path).map_err(|e| e.to_string())?;
+        store
+            .tombstone_annotation(&annot_id, updated_at_ms)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })();
+    to_c_json(res)
+}

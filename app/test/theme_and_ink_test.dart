@@ -6,6 +6,7 @@ import 'package:rosepdf/core/platform_profile.dart';
 import 'package:rosepdf/core/rust_bridge.dart';
 import 'package:rosepdf/features/ink/stylus_ink_overlay.dart';
 import 'package:rosepdf/features/library/library_home_page.dart';
+import 'package:rosepdf/features/reader/annotation_model.dart';
 import 'package:rosepdf/features/reader/command_palette.dart';
 import 'package:rosepdf/main.dart';
 import 'package:rosepdf/theme/paper_presets.dart';
@@ -164,6 +165,34 @@ void main() {
 
       expect(rust.deleteInkStroke(dbPath, 'ink_test_1', 6000), isTrue);
       expect(rust.listInkStrokes(dbPath, fp.docId), isEmpty);
+
+      // End-to-end SQLite Annotation + Obsidian lossless Markdown merge via Rust FFI
+      final annot = RoseAnnotation(
+        id: 'hl_test_1',
+        docId: fp.docId,
+        page: 5,
+        color: RoseSemanticColor.amberGold,
+        rects: const [RoseNormalizedRect(x: 0.1, y: 0.2, w: 0.5, h: 0.04)],
+        quotedText: 'Tensor decomposition generalizes matrix factorization.',
+        comment: '核心性质 [[Tensor]]',
+        updatedAtMs: 7000,
+      );
+      expect(rust.saveAnnotation(dbPath, annot.toRustJson()), isTrue);
+      final loadedAnnots = rust.listAnnotations(dbPath, fp.docId);
+      expect(loadedAnnots.length, 1);
+
+      final md = rust.mergeObsidianNote(
+        existingMarkdown: '# My Notes\n\nKeep my own thoughts.\n',
+        docJson: doc.toRustJson(PaperTintPreset.ricePaper),
+        annotationsJson: loadedAnnots,
+      );
+      expect(md, isNotNull);
+      expect(md!, contains('Keep my own thoughts.'));
+      expect(md, contains('> [!important] 核心定义'));
+      expect(md, contains('rosepdf://open?doc=${fp.docId}&page=5'));
+
+      expect(rust.deleteAnnotation(dbPath, 'hl_test_1', 8000), isTrue);
+      expect(rust.listAnnotations(dbPath, fp.docId), isEmpty);
     } finally {
       tempDir.deleteSync(recursive: true);
     }
