@@ -1,0 +1,49 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.idea/
+.vscode/
+*.iml
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+**/doc/api/
+*.g.dart
+*.freezed.dart
+app/windows/flutter/ephemeral/
+app/android/.gradle/
+app/android/local.properties
+app/android/app/debug/
+app/android/app/profile/
+app/android/app/release/
+
+# Rust / Cargo
+target/
+**/*.rs.bk
+*.pdb
+Cargo.lock
+
+# Native / FFI binaries & caches
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+third_party/pdfium/
+
+# Secrets & local test assets
+.env
+.env.local
+*.jks
+*.keystore
+key.properties
+local_samples/
