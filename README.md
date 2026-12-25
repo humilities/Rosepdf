@@ -65,6 +65,10 @@ cd ../../app && flutter analyze && flutter test
 
 # 4. 一键构建 Windows Release 并打包 rose_core.dll
 cd .. && .\scripts\build_windows.ps1 -Mode release
+
+# 5. 一键交叉编译 librose_core.so (arm64-v8a) 并打出 OPPO Pad 5 / Android Release APK
+.\scripts\build_android.ps1          # 仅打包 APK
+.\scripts\build_android.ps1 -Install # 打包并通过 adb 直装已连接的平板
 ```
 
 ---
