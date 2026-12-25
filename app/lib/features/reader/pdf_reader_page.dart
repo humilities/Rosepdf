@@ -24,8 +24,9 @@ class PdfReaderPage extends StatefulWidget {
     required this.onToggleDark,
     required this.initialPreset,
     required this.onPaperPresetChanged,
-    this.onKindChanged,
+    this.onDocumentUpdated,
     required this.rust,
+    this.dbPath,
   });
 
   final LibraryDocEntry entry;
@@ -33,8 +34,9 @@ class PdfReaderPage extends StatefulWidget {
   final VoidCallback onToggleDark;
   final PaperTintPreset initialPreset;
   final ValueChanged<PaperTintPreset> onPaperPresetChanged;
-  final ValueChanged<bool>? onKindChanged;
+  final ValueChanged<LibraryDocEntry>? onDocumentUpdated;
   final RoseCoreBridge? rust;
+  final String? dbPath;
 
   @override
   State<PdfReaderPage> createState() => _PdfReaderPageState();
@@ -51,6 +53,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   late final RoseDeviceProfile _profile;
   late PaperTintPreset _paperPreset;
   late bool _isPaperMode;
+  bool _twoPageSpread = false;
   bool _showOutline = false;
   bool _splitView = false;
   double _splitRatio = 0.5;
@@ -69,8 +72,8 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   final List<int> _undoPageStack = [];
 
   List<PdfOutlineNode> _outline = const [];
-  int _currentPage = 1;
-  int _totalPages = 0;
+  late int _currentPage;
+  late int _totalPages;
 
   @override
   void initState() {
@@ -79,8 +82,34 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
     _palmRejection = _profile.defaultPalmRejection;
     _paperPreset = widget.initialPreset;
     _isPaperMode = widget.entry.isPaper;
+    _currentPage = widget.entry.currentPage.clamp(1, 999999);
+    _totalPages = widget.entry.pageCount;
     _textSearcher = PdfTextSearcher(_primaryController)
       ..addListener(_onSearchUpdated);
+    _loadPersistedInk();
+  }
+
+  void _loadPersistedInk() {
+    final rust = widget.rust;
+    final dbPath = widget.dbPath;
+    if (rust == null || dbPath == null) return;
+    final rows = rust.listInkStrokes(dbPath, widget.entry.docId);
+    for (final row in rows) {
+      final stroke = NormalizedInkStroke.fromRustJson(row);
+      _strokesByPage.putIfAbsent(stroke.pageNumber, () => []).add(stroke);
+      _undoPageStack.add(stroke.pageNumber);
+    }
+  }
+
+  void _notifyDocState() {
+    widget.onDocumentUpdated?.call(
+      widget.entry.copyWith(
+        isPaper: _isPaperMode,
+        pageCount: _totalPages,
+        currentPage: _currentPage,
+        lastOpenedMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
   }
 
   @override
@@ -103,6 +132,7 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       _outline = outline;
       _totalPages = doc.pages.length;
     });
+    _notifyDocState();
   }
 
   void _fitWidth(
@@ -137,7 +167,18 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
   }
 
   void _toggleSplitView() {
-    setState(() => _splitView = !_splitView);
+    setState(() {
+      _splitView = !_splitView;
+      if (_splitView) _twoPageSpread = false;
+    });
+    _scheduleRefit();
+  }
+
+  void _toggleTwoPageSpread() {
+    setState(() {
+      _twoPageSpread = !_twoPageSpread;
+      if (_twoPageSpread) _splitView = false;
+    });
     _scheduleRefit();
   }
 
@@ -210,6 +251,12 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
           onExecute: _toggleSplitView,
         ),
         PaletteAction(
+          icon: Icons.auto_stories_outlined,
+          title: _twoPageSpread ? '切换为单栏连续滚动' : '开启书籍双页对开',
+          keywords: 'spread book facing 双页 对开 书籍',
+          onExecute: _toggleTwoPageSpread,
+        ),
+        PaletteAction(
           icon: Icons.toc_rounded,
           title: _showOutline ? '收起目录大纲' : '展开目录大纲',
           shortcut: 'Ctrl+B',
@@ -271,17 +318,31 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       _strokesByPage.putIfAbsent(stroke.pageNumber, () => []).add(stroke);
       _undoPageStack.add(stroke.pageNumber);
     });
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.saveInkStroke(
+        widget.dbPath!,
+        stroke.toRustJson(widget.entry.docId),
+      );
+    }
   }
 
   void _undoLastStroke() {
     if (_undoPageStack.isEmpty) return;
+    NormalizedInkStroke? removed;
     setState(() {
       final page = _undoPageStack.removeLast();
       final list = _strokesByPage[page];
       if (list != null && list.isNotEmpty) {
-        list.removeLast();
+        removed = list.removeLast();
       }
     });
+    if (removed != null && widget.rust != null && widget.dbPath != null) {
+      widget.rust!.deleteInkStroke(
+        widget.dbPath!,
+        removed!.id,
+        DateTime.now().millisecondsSinceEpoch,
+      );
+    }
   }
 
   void _clearCurrentPageStrokes() {
@@ -289,6 +350,14 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
       _strokesByPage.remove(_currentPage);
       _undoPageStack.removeWhere((p) => p == _currentPage);
     });
+    if (widget.rust != null && widget.dbPath != null) {
+      widget.rust!.clearPageInk(
+        widget.dbPath!,
+        widget.entry.docId,
+        _currentPage,
+        DateTime.now().millisecondsSinceEpoch,
+      );
+    }
   }
 
   Widget _buildPdfPane(
@@ -303,17 +372,26 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
 
     final allowPanZoom = !_inkMode || _palmRejection;
 
+    final PdfPageLayoutStrategy layoutStrategy = (_twoPageSpread && !_splitView)
+        ? const FacingPagesLayout(
+            margin: 18,
+            coverPage: true,
+            fitMode: PdfFitMode.fill,
+          )
+        : const SequentialPagesLayout(
+            spacing: 14,
+            margin: 18,
+            fitMode: PdfFitMode.fill,
+          );
+
     return ClipRect(
       child: PdfViewer.file(
         widget.entry.filePath,
         controller: controller,
+        initialPageNumber: isPrimary ? _currentPage : 1,
         params: PdfViewerParams(
           backgroundColor: p.background,
-          layoutStrategy: const SequentialPagesLayout(
-            spacing: 14,
-            margin: 18,
-            fitMode: PdfFitMode.fill,
-          ),
+          layoutStrategy: layoutStrategy,
           panEnabled: allowPanZoom,
           scaleEnabled: allowPanZoom,
           matchTextColor: const Color(0x66EBD08A),
@@ -351,8 +429,9 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
             }
           },
           onPageChanged: (pageNumber) {
-            if (isPrimary && pageNumber != null) {
+            if (isPrimary && pageNumber != null && pageNumber != _currentPage) {
               setState(() => _currentPage = pageNumber);
+              _notifyDocState();
             }
           },
           pageOverlaysBuilder: (context, pageRect, page) => [
@@ -560,10 +639,18 @@ class _PdfReaderPageState extends State<PdfReaderPage> {
                           isRightSelected: _isPaperMode,
                           onChanged: (isPaper) {
                             setState(() => _isPaperMode = isPaper);
-                            widget.onKindChanged?.call(isPaper);
+                            _notifyDocState();
                           },
                         ),
-                        const SizedBox(width: 8),
+                        const SizedBox(width: 6),
+                        MacIconButton(
+                          icon: Icons.auto_stories_outlined,
+                          tooltip: _twoPageSpread ? '关闭书籍双页对开' : '书籍双页对开',
+                          active: _twoPageSpread,
+                          size: _profile.iconButtonSize,
+                          onPressed: _toggleTwoPageSpread,
+                        ),
+                        const SizedBox(width: 4),
 
                         // Paper tint swatch popover
                         PopupMenuButton<PaperTintPreset>(

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:rosepdf/core/platform_profile.dart';
 import 'package:rosepdf/core/rust_bridge.dart';
 import 'package:rosepdf/features/ink/stylus_ink_overlay.dart';
+import 'package:rosepdf/features/library/library_home_page.dart';
 import 'package:rosepdf/features/reader/command_palette.dart';
 import 'package:rosepdf/main.dart';
 import 'package:rosepdf/theme/paper_presets.dart';
@@ -117,5 +118,54 @@ void main() {
     expect(fp, isNotNull);
     expect(fp!.docId.length, 16);
     expect(fp.fileSize, greaterThan(0));
+
+    // End-to-end SQLite Document & Ink Stroke persistence roundtrip via Rust FFI
+    final tempDir = Directory.systemTemp.createTempSync('rosepdf_ffi_test_');
+    try {
+      final dbPath = '${tempDir.path}${Platform.pathSeparator}test.db';
+      final doc = LibraryDocEntry(
+        title: 'Tensor Decomposition',
+        filePath: pubspec.absolute.path,
+        docId: fp.docId,
+        fileSizeBytes: fp.fileSize,
+        isPaper: true,
+        pageCount: 14,
+        currentPage: 5,
+        lastOpenedMs: 123456,
+      );
+      expect(
+        rust.upsertDocument(dbPath, doc.toRustJson(PaperTintPreset.ricePaper)),
+        isTrue,
+      );
+      final docs = rust.listDocuments(dbPath);
+      expect(docs.length, 1);
+      final restoredDoc = LibraryDocEntry.fromRustJson(docs.first);
+      expect(restoredDoc.currentPage, 5);
+      expect(restoredDoc.pageCount, 14);
+
+      final stroke = NormalizedInkStroke(
+        id: 'ink_test_1',
+        pageNumber: 5,
+        color: const Color(0xFF0E3F6E),
+        normalizedWidth: 0.0034,
+        isHighlighter: false,
+        updatedAtMs: 5000,
+        points: const [
+          NormalizedInkPoint(nx: 0.1, ny: 0.2, pressure: 0.7),
+          NormalizedInkPoint(nx: 0.3, ny: 0.4, pressure: 0.8),
+        ],
+      );
+      expect(rust.saveInkStroke(dbPath, stroke.toRustJson(fp.docId)), isTrue);
+      final loadedInk = rust.listInkStrokes(dbPath, fp.docId);
+      expect(loadedInk.length, 1);
+      final restoredStroke = NormalizedInkStroke.fromRustJson(loadedInk.first);
+      expect(restoredStroke.points.length, 2);
+      expect(restoredStroke.pageNumber, 5);
+
+      expect(rust.deleteInkStroke(dbPath, 'ink_test_1', 6000), isTrue);
+      expect(rust.listInkStrokes(dbPath, fp.docId), isEmpty);
+    } finally {
+      tempDir.deleteSync(recursive: true);
+    }
   });
 }

@@ -84,6 +84,12 @@ impl RoseStore {
         Ok(())
     }
 
+    pub fn delete_document(&self, doc_id: &str) -> RoseResult<()> {
+        self.conn
+            .execute("DELETE FROM documents WHERE doc_id = ?1", params![doc_id])?;
+        Ok(())
+    }
+
     pub fn list_recent_documents(&self, limit: usize) -> RoseResult<Vec<DocumentRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT payload_json FROM documents ORDER BY last_opened_ms DESC LIMIT ?1",
@@ -170,6 +176,34 @@ impl RoseStore {
             out.push(serde_json::from_str(&row?)?);
         }
         Ok(out)
+    }
+
+    pub fn list_all_ink_strokes(&self, doc_id: &str) -> RoseResult<Vec<InkStroke>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM ink_strokes WHERE doc_id = ?1 AND deleted = 0 ORDER BY page ASC, updated_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![doc_id], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn tombstone_ink_stroke(&self, id: &str, updated_at_ms: i64) -> RoseResult<()> {
+        self.conn.execute(
+            "UPDATE ink_strokes SET deleted = 1, updated_at_ms = ?2 WHERE id = ?1 AND ?2 >= updated_at_ms",
+            params![id, updated_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn tombstone_page_ink(&self, doc_id: &str, page: u32, updated_at_ms: i64) -> RoseResult<()> {
+        self.conn.execute(
+            "UPDATE ink_strokes SET deleted = 1, updated_at_ms = ?3 WHERE doc_id = ?1 AND page = ?2",
+            params![doc_id, page as i64, updated_at_ms],
+        )?;
+        Ok(())
     }
 
     /// Exports all annotations (including tombstones) for a document to a sidecar JSONL file.

@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
@@ -8,26 +9,48 @@ class NormalizedInkPoint {
     required this.nx,
     required this.ny,
     required this.pressure,
+    this.tMs = 0,
   });
 
   final double nx;
   final double ny;
   final double pressure;
+  final int tMs;
 
   Offset toPageOffset(Size pageSize) =>
       Offset(nx * pageSize.width, ny * pageSize.height);
+
+  Map<String, dynamic> toRustJson() => {
+        'x': nx,
+        'y': ny,
+        'pressure': pressure,
+        'tilt_x': 0.0,
+        'tilt_y': 0.0,
+        't_ms': tMs,
+      };
+
+  static NormalizedInkPoint fromRustJson(Map<String, dynamic> j) =>
+      NormalizedInkPoint(
+        nx: (j['x'] as num).toDouble(),
+        ny: (j['y'] as num).toDouble(),
+        pressure: (j['pressure'] as num).toDouble(),
+        tMs: (j['t_ms'] as num?)?.toInt() ?? 0,
+      );
 }
 
 /// Resolution-independent vector ink stroke anchored to a specific PDF page.
 class NormalizedInkStroke {
   NormalizedInkStroke({
+    required this.id,
     required this.pageNumber,
     required this.color,
     required this.normalizedWidth,
     required this.isHighlighter,
     required this.points,
+    required this.updatedAtMs,
   });
 
+  final String id;
   final int pageNumber;
   final Color color;
 
@@ -35,12 +58,39 @@ class NormalizedInkStroke {
   final double normalizedWidth;
   final bool isHighlighter;
   final List<NormalizedInkPoint> points;
+  final int updatedAtMs;
+
+  Map<String, dynamic> toRustJson(String docId) => {
+        'id': id,
+        'doc_id': docId,
+        'page': pageNumber,
+        'tool': isHighlighter ? 'highlighter' : 'fountain_pen',
+        'color_argb': color.toARGB32(),
+        'base_width': normalizedWidth,
+        'points': points.map((p) => p.toRustJson()).toList(),
+        'updated_at_ms': updatedAtMs,
+        'device_id': Platform.operatingSystem,
+        'deleted': false,
+      };
+
+  static NormalizedInkStroke fromRustJson(Map<String, dynamic> j) {
+    final pts = (j['points'] as List? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(NormalizedInkPoint.fromRustJson)
+        .toList();
+    return NormalizedInkStroke(
+      id: j['id'] as String,
+      pageNumber: (j['page'] as num).toInt(),
+      color: Color((j['color_argb'] as num).toInt()),
+      normalizedWidth: (j['base_width'] as num).toDouble(),
+      isHighlighter: j['tool'] == 'highlighter',
+      points: pts,
+      updatedAtMs: (j['updated_at_ms'] as num).toInt(),
+    );
+  }
 }
 
 /// Per-page vector ink layer mounted inside `pdfrx`'s `pageOverlaysBuilder`.
-///
-/// Strokes are captured and rendered in normalized `[0, 1]` page space so they
-/// stay glued to PDF text/equations across scroll, zoom, resize, and split view.
 class PageInkOverlay extends StatefulWidget {
   const PageInkOverlay({
     super.key,
@@ -72,6 +122,8 @@ class PageInkOverlay extends StatefulWidget {
 class _PageInkOverlayState extends State<PageInkOverlay> {
   NormalizedInkStroke? _activeStroke;
   int? _activePointerId;
+  int _strokeStartMs = 0;
+  static int _idCounter = 0;
 
   bool _acceptsPointer(PointerEvent event) {
     if (!widget.inkEnabled) return false;
@@ -91,34 +143,41 @@ class _PageInkOverlayState extends State<PageInkOverlay> {
     return p.clamp(0.25, 1.0);
   }
 
-  NormalizedInkPoint _toNormalized(PointerEvent event) {
+  NormalizedInkPoint _toNormalized(PointerEvent event, int tMs) {
     final w = widget.pageSize.width <= 0 ? 1.0 : widget.pageSize.width;
     final h = widget.pageSize.height <= 0 ? 1.0 : widget.pageSize.height;
     return NormalizedInkPoint(
       nx: (event.localPosition.dx / w).clamp(0.0, 1.0),
       ny: (event.localPosition.dy / h).clamp(0.0, 1.0),
       pressure: _normalizedPressure(event),
+      tMs: tMs,
     );
   }
 
   void _onPointerDown(PointerDownEvent event) {
     if (!_acceptsPointer(event) || _activePointerId != null) return;
     _activePointerId = event.pointer;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _strokeStartMs = now;
+    _idCounter += 1;
     setState(() {
       _activeStroke = NormalizedInkStroke(
+        id: 'ink_${now}_$_idCounter',
         pageNumber: widget.pageNumber,
         color: widget.strokeColor,
         normalizedWidth: widget.normalizedBaseWidth,
         isHighlighter: widget.isHighlighter,
-        points: [_toNormalized(event)],
+        updatedAtMs: now,
+        points: [_toNormalized(event, 0)],
       );
     });
   }
 
   void _onPointerMove(PointerMoveEvent event) {
     if (event.pointer != _activePointerId || _activeStroke == null) return;
+    final dt = DateTime.now().millisecondsSinceEpoch - _strokeStartMs;
     setState(() {
-      _activeStroke!.points.add(_toNormalized(event));
+      _activeStroke!.points.add(_toNormalized(event, dt < 0 ? 0 : dt));
     });
   }
 

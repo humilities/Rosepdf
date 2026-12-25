@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:pdfrx/pdfrx.dart';
 
 import '../../core/platform_profile.dart';
 import '../../core/rust_bridge.dart';
@@ -17,6 +18,9 @@ class LibraryDocEntry {
     required this.docId,
     required this.fileSizeBytes,
     required this.isPaper,
+    this.pageCount = 0,
+    this.currentPage = 1,
+    this.lastOpenedMs = 0,
   });
 
   final String title;
@@ -24,18 +28,61 @@ class LibraryDocEntry {
   final String docId;
   final int fileSizeBytes;
   final bool isPaper;
+  final int pageCount;
+  final int currentPage;
+  final int lastOpenedMs;
 
-  LibraryDocEntry copyWith({bool? isPaper}) => LibraryDocEntry(
+  double get progress =>
+      pageCount > 0 ? (currentPage / pageCount).clamp(0.0, 1.0) : 0.0;
+
+  LibraryDocEntry copyWith({
+    bool? isPaper,
+    int? pageCount,
+    int? currentPage,
+    int? lastOpenedMs,
+  }) =>
+      LibraryDocEntry(
         title: title,
         filePath: filePath,
         docId: docId,
         fileSizeBytes: fileSizeBytes,
         isPaper: isPaper ?? this.isPaper,
+        pageCount: pageCount ?? this.pageCount,
+        currentPage: currentPage ?? this.currentPage,
+        lastOpenedMs: lastOpenedMs ?? this.lastOpenedMs,
+      );
+
+  Map<String, dynamic> toRustJson(PaperTintPreset preset) => {
+        'doc_id': docId,
+        'title': title,
+        'authors': null,
+        'file_path': filePath,
+        'file_size': fileSizeBytes,
+        'kind': isPaper ? 'paper' : 'book',
+        'page_count': pageCount,
+        'current_page': currentPage,
+        'paper_preset': preset.id,
+        'zotero_key': null,
+        'citekey': null,
+        'doi': null,
+        'last_opened_ms': lastOpenedMs,
+      };
+
+  static LibraryDocEntry fromRustJson(Map<String, dynamic> j) =>
+      LibraryDocEntry(
+        docId: j['doc_id'] as String,
+        title: j['title'] as String,
+        filePath: j['file_path'] as String,
+        fileSizeBytes: (j['file_size'] as num).toInt(),
+        isPaper: j['kind'] != 'book',
+        pageCount: (j['page_count'] as num?)?.toInt() ?? 0,
+        currentPage: (j['current_page'] as num?)?.toInt() ?? 1,
+        lastOpenedMs: (j['last_opened_ms'] as num?)?.toInt() ?? 0,
       );
 }
 
-/// Calm, macOS-inspired library workspace with smooth responsive sidebar
-/// (Windows Desktop + OPPO Pad 5 7:5 ReadFit adaptive layout).
+/// macOS Sequoia / Prism Glass–inspired inset-sheet library workspace with
+/// live PDFium page-1 cover thumbnails and Rust SQLite persistence.
 class LibraryHomePage extends StatefulWidget {
   const LibraryHomePage({
     super.key,
@@ -60,12 +107,44 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
   String _selectedFilter = 'all';
   String _query = '';
   bool _sidebarOpen = true;
+  bool _gridMode = true;
   RoseCoreBridge? _rust;
+  String? _dbPath;
 
   @override
   void initState() {
     super.initState();
     _rust = RoseCoreBridge.tryLoad();
+    _loadPersistedLibrary();
+  }
+
+  Future<void> _loadPersistedLibrary() async {
+    final dbPath = await RoseCoreBridge.resolveDbPath();
+    if (!mounted) return;
+    _dbPath = dbPath;
+    if (_rust == null || dbPath == null) return;
+    final rows = _rust!.listDocuments(dbPath, limit: 120);
+    if (!mounted || rows.isEmpty) return;
+    setState(() {
+      _recentDocs
+        ..clear()
+        ..addAll(rows.map(LibraryDocEntry.fromRustJson));
+    });
+  }
+
+  void _persistDoc(LibraryDocEntry entry) {
+    if (_rust != null && _dbPath != null) {
+      _rust!.upsertDocument(_dbPath!, entry.toRustJson(widget.paperPreset));
+    }
+  }
+
+  void _deleteDoc(LibraryDocEntry entry) {
+    setState(() {
+      _recentDocs.removeWhere((d) => d.docId == entry.docId);
+    });
+    if (_rust != null && _dbPath != null) {
+      _rust!.deleteDocument(_dbPath!, entry.docId);
+    }
   }
 
   @override
@@ -91,46 +170,72 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
     final fileName = path.split(Platform.pathSeparator).last;
     final title =
         fileName.replaceAll(RegExp(r'\.pdf$', caseSensitive: false), '');
-    final defaultPaper = _selectedFilter != 'book';
+    final now = DateTime.now().millisecondsSinceEpoch;
 
-    final entry = LibraryDocEntry(
-      title: title,
-      filePath: path,
-      docId: docId,
-      fileSizeBytes: fileSize,
-      isPaper: defaultPaper,
-    );
+    final existingIdx = _recentDocs.indexWhere((d) => d.docId == docId);
+    final entry = existingIdx >= 0
+        ? _recentDocs[existingIdx].copyWith(lastOpenedMs: now)
+        : LibraryDocEntry(
+            title: title,
+            filePath: path,
+            docId: docId,
+            fileSizeBytes: fileSize,
+            isPaper: _selectedFilter != 'book',
+            lastOpenedMs: now,
+          );
 
     setState(() {
-      _recentDocs.removeWhere((d) => d.filePath == path);
+      _recentDocs.removeWhere((d) => d.docId == docId);
       _recentDocs.insert(0, entry);
     });
+    _persistDoc(entry);
 
     if (!mounted) return;
     _openReader(entry);
   }
 
   void _openReader(LibraryDocEntry entry) {
+    if (!File(entry.filePath).existsSync()) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          behavior: SnackBarBehavior.floating,
+          width: 340,
+          content: Text('文件已移动或删除：${entry.title}'),
+        ),
+      );
+      return;
+    }
+
+    final touched = entry.copyWith(
+      lastOpenedMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    setState(() {
+      _recentDocs.removeWhere((d) => d.docId == touched.docId);
+      _recentDocs.insert(0, touched);
+    });
+    _persistDoc(touched);
+
     MacMotion.hapticTick();
     Navigator.of(context).push(
       buildMacPageRoute<void>(
         PdfReaderPage(
-          entry: entry,
+          entry: touched,
           isDark: widget.isDark,
           onToggleDark: widget.onToggleDark,
           initialPreset: widget.paperPreset,
           onPaperPresetChanged: widget.onPaperPresetChanged,
-          onKindChanged: (isPaper) {
+          onDocumentUpdated: (updated) {
             setState(() {
-              final idx = _recentDocs.indexWhere(
-                (d) => d.filePath == entry.filePath,
-              );
+              final idx =
+                  _recentDocs.indexWhere((d) => d.docId == updated.docId);
               if (idx >= 0) {
-                _recentDocs[idx] = _recentDocs[idx].copyWith(isPaper: isPaper);
+                _recentDocs[idx] = updated;
               }
             });
+            _persistDoc(updated);
           },
           rust: _rust,
+          dbPath: _dbPath,
         ),
       ),
     );
@@ -167,62 +272,57 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
       _ => '书库',
     };
 
+    // macOS Sequoia / Prism Glass framing: outer shell on calm L0 sidebar surface,
+    // main library inside an inset floating rounded L1 sheet!
     return Scaffold(
-      backgroundColor: p.background,
+      backgroundColor: p.sidebar,
       body: Row(
         children: [
-          // Smooth animated macOS-style collapsible sidebar
+          // Smooth animated macOS sidebar (no hard border line — sheet creates separation)
           AnimatedContainer(
             duration: MacMotion.panel,
             curve: MacMotion.spring,
-            width: effectiveSidebarOpen ? 204 : 0,
-            decoration: BoxDecoration(
-              color: p.sidebar,
-              border: Border(
-                right: BorderSide(
-                  color: effectiveSidebarOpen ? p.border : Colors.transparent,
-                  width: 1,
-                ),
-              ),
-            ),
+            width: effectiveSidebarOpen ? 208 : 0,
             child: ClipRect(
               child: OverflowBox(
                 alignment: Alignment.topLeft,
-                minWidth: 204,
-                maxWidth: 204,
+                minWidth: 208,
+                maxWidth: 208,
                 child: AnimatedOpacity(
                   duration: MacMotion.standard,
                   opacity: effectiveSidebarOpen ? 1.0 : 0.0,
                   child: SafeArea(
                     child: Padding(
-                      padding: const EdgeInsets.fromLTRB(14, 22, 14, 16),
+                      padding: const EdgeInsets.fromLTRB(14, 18, 12, 16),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 10),
-                            child: Row(
-                              children: [
-                                Container(
-                                  width: 8,
-                                  height: 8,
-                                  decoration: BoxDecoration(
-                                    color: p.primary,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                                const SizedBox(width: 9),
-                                Text(
-                                  'RosePDF',
-                                  style: textTheme.headlineSmall?.copyWith(
-                                    fontSize: 17,
-                                    letterSpacing: -0.2,
-                                  ),
-                                ),
-                              ],
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            child: Text(
+                              'RosePDF',
+                              style: textTheme.headlineSmall?.copyWith(
+                                fontSize: 17,
+                                letterSpacing: -0.2,
+                              ),
                             ),
                           ),
-                          const SizedBox(height: 22),
+                          const SizedBox(height: 18),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 10),
+                            child: Text(
+                              '文库',
+                              style: textTheme.bodySmall?.copyWith(
+                                fontSize: 11,
+                                letterSpacing: 0.8,
+                                color: p.mutedForeground.withValues(alpha: 0.7),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
                           _MacSidebarRow(
                             icon: Icons.layers_outlined,
                             label: '全部',
@@ -268,187 +368,502 @@ class _LibraryHomePageState extends State<LibraryHomePage> {
             ),
           ),
 
-          // Main Sanctuary Surface
+          // Inset Floating macOS Main Sheet (L1 surface with 12px continuous radius + whisper rim)
           Expanded(
-            child: SafeArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(28, 22, 32, 16),
-                    child: Row(
-                      children: [
-                        if (!isCompactWidth) ...[
-                          MacIconButton(
-                            icon: Icons.view_sidebar_outlined,
-                            tooltip: _sidebarOpen ? '收起侧栏' : '展开侧栏',
-                            active: false,
-                            onPressed: () =>
-                                setState(() => _sidebarOpen = !_sidebarOpen),
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                        AnimatedSwitcher(
-                          duration: MacMotion.standard,
-                          switchInCurve: MacMotion.spring,
-                          child: Text(
-                            sectionTitle,
-                            key: ValueKey(sectionTitle),
-                            style: textTheme.headlineSmall?.copyWith(
-                              fontSize: 21,
-                            ),
-                          ),
-                        ),
-                        const Spacer(),
-                        if (_recentDocs.isNotEmpty) ...[
-                          SizedBox(
-                            width: 210,
-                            height: 34,
-                            child: TextField(
-                              controller: _searchController,
-                              onChanged: (v) => setState(() => _query = v),
-                              style: textTheme.bodySmall?.copyWith(
-                                color: p.foreground,
-                              ),
-                              decoration: InputDecoration(
-                                hintText: '搜索文档...',
-                                hintStyle: textTheme.bodySmall,
-                                prefixIcon: Icon(
-                                  Icons.search_rounded,
-                                  size: 15,
-                                  color: p.mutedForeground,
-                                ),
-                                filled: true,
-                                fillColor: p.foreground.withValues(
-                                  alpha: p.isDark ? 0.06 : 0.045,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                ),
-                                border: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide.none,
-                                ),
-                                focusedBorder: OutlineInputBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                  borderSide: BorderSide(color: p.cardBorder),
-                                ),
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                        ],
-                        _MacPrimaryButton(
-                          icon: Icons.add_rounded,
-                          label: '打开 PDF',
-                          onPressed: _pickAndOpenPdf,
-                        ),
-                      ],
-                    ),
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                effectiveSidebarOpen ? 0 : 8,
+                8,
+                8,
+                8,
+              ),
+              child: Container(
+                decoration: BoxDecoration(
+                  color: p.background,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: p.isDark
+                        ? const Color(0x1EB8E3F7)
+                        : const Color(0x1E143D66),
+                    width: 0.8,
                   ),
-                  Divider(height: 1, color: p.border),
+                  boxShadow: [
+                    BoxShadow(
+                      color: p.isDark
+                          ? const Color(0x38020A14)
+                          : const Color(0x0E102A43),
+                      blurRadius: 18,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Minimal Unified Sheet Header
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(22, 16, 24, 14),
+                      child: Row(
+                        children: [
+                          if (!isCompactWidth) ...[
+                            MacIconButton(
+                              icon: Icons.view_sidebar_outlined,
+                              tooltip: _sidebarOpen ? '收起侧栏' : '展开侧栏',
+                              size: profile.iconButtonSize,
+                              onPressed: () => setState(
+                                () => _sidebarOpen = !_sidebarOpen,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
+                          AnimatedSwitcher(
+                            duration: MacMotion.standard,
+                            switchInCurve: MacMotion.spring,
+                            child: Text(
+                              sectionTitle,
+                              key: ValueKey(sectionTitle),
+                              style: textTheme.titleMedium?.copyWith(
+                                fontSize: 16,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                          if (filteredDocs.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            Text(
+                              '${filteredDocs.length}',
+                              style: textTheme.labelMedium?.copyWith(
+                                color: p.mutedForeground,
+                              ),
+                            ),
+                          ],
+                          const Spacer(),
+                          if (_recentDocs.isNotEmpty) ...[
+                            SizedBox(
+                              width: 196,
+                              height: 30,
+                              child: TextField(
+                                controller: _searchController,
+                                onChanged: (v) => setState(() => _query = v),
+                                style: textTheme.bodySmall?.copyWith(
+                                  color: p.foreground,
+                                ),
+                                decoration: InputDecoration(
+                                  hintText: '搜索...',
+                                  hintStyle: textTheme.bodySmall,
+                                  prefixIcon: Icon(
+                                    Icons.search_rounded,
+                                    size: 15,
+                                    color: p.mutedForeground,
+                                  ),
+                                  prefixIconConstraints: const BoxConstraints(
+                                    minWidth: 32,
+                                  ),
+                                  filled: true,
+                                  fillColor: p.foreground.withValues(
+                                    alpha: p.isDark ? 0.055 : 0.045,
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    vertical: 0,
+                                    horizontal: 10,
+                                  ),
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(7),
+                                    borderSide: BorderSide.none,
+                                  ),
+                                  focusedBorder: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(7),
+                                    borderSide: BorderSide(
+                                      color: p.cardBorder,
+                                      width: 0.8,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            MacSlidingToggle(
+                              leftLabel: '封面',
+                              rightLabel: '列表',
+                              isRightSelected: !_gridMode,
+                              onChanged: (isList) =>
+                                  setState(() => _gridMode = !isList),
+                            ),
+                            const SizedBox(width: 10),
+                          ],
+                          _MacTintedActionButton(
+                            icon: Icons.add_rounded,
+                            label: '打开 PDF',
+                            onPressed: _pickAndOpenPdf,
+                          ),
+                        ],
+                      ),
+                    ),
+                    Divider(height: 1, color: p.border.withValues(alpha: 0.6)),
 
-                  Expanded(
-                    child: AnimatedSwitcher(
-                      duration: MacMotion.standard,
-                      switchInCurve: MacMotion.spring,
-                      child: filteredDocs.isEmpty
-                          ? Center(
-                              key: const ValueKey('empty'),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    Icons.auto_stories_outlined,
-                                    size: 34,
-                                    color: p.mutedForeground.withValues(
-                                      alpha: 0.6,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 14),
-                                  Text(
-                                    _recentDocs.isEmpty
-                                        ? '选择一份 PDF 开始阅读'
-                                        : '没有匹配的文档',
-                                    style: textTheme.titleMedium?.copyWith(
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 5),
-                                  Text(
-                                    '书籍精读 · 论文分屏 · 压感手写 · Ctrl+K 快捷命令',
-                                    style: textTheme.bodySmall,
-                                  ),
-                                  if (_recentDocs.isEmpty) ...[
-                                    const SizedBox(height: 20),
-                                    OutlinedButton(
-                                      style: OutlinedButton.styleFrom(
-                                        foregroundColor: p.foreground,
-                                        side: BorderSide(color: p.border),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 18,
-                                          vertical: 11,
-                                        ),
-                                        shape: RoundedRectangleBorder(
-                                          borderRadius:
-                                              BorderRadius.circular(8),
-                                        ),
-                                      ),
-                                      onPressed: _pickAndOpenPdf,
-                                      child: const Text('从本地选择文件'),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            )
-                          : ListView.separated(
-                              key: ValueKey('${_selectedFilter}_${filteredDocs.length}'),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 28,
-                                vertical: 16,
-                              ),
-                              itemCount: filteredDocs.length,
-                              separatorBuilder: (_, _) => Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                ),
-                                child: Divider(height: 1, color: p.border),
-                              ),
-                              itemBuilder: (_, index) {
-                                final doc = filteredDocs[index];
-                                return _MacDocListRow(
-                                  doc: doc,
-                                  sizeLabel: _formatSize(doc.fileSizeBytes),
-                                  relyOnHover: profile.relyOnHover,
-                                  onTap: () => _openReader(doc),
-                                  onToggleKind: () {
-                                    setState(() {
-                                      final i = _recentDocs.indexWhere(
-                                        (d) => d.filePath == doc.filePath,
-                                      );
-                                      if (i >= 0) {
-                                        _recentDocs[i] = _recentDocs[i]
-                                            .copyWith(isPaper: !doc.isPaper);
-                                      }
-                                    });
-                                  },
-                                  onRemove: () {
-                                    setState(() {
-                                      _recentDocs.removeWhere(
-                                        (d) => d.filePath == doc.filePath,
-                                      );
-                                    });
-                                  },
-                                );
-                              },
-                            ),
+                    // Content area: Cover Grid or Clean List
+                    Expanded(
+                      child: AnimatedSwitcher(
+                        duration: MacMotion.standard,
+                        switchInCurve: MacMotion.spring,
+                        child: filteredDocs.isEmpty
+                            ? _buildEmptyState(context)
+                            : (_gridMode
+                                ? _buildCoverGrid(filteredDocs, profile)
+                                : _buildListView(filteredDocs, profile)),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyState(BuildContext context) {
+    final p = context.rose;
+    final textTheme = Theme.of(context).textTheme;
+    return Center(
+      key: const ValueKey('empty'),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 52,
+            height: 52,
+            decoration: BoxDecoration(
+              color: p.foreground.withValues(alpha: p.isDark ? 0.05 : 0.04),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: Icon(
+              Icons.auto_stories_outlined,
+              size: 24,
+              color: p.mutedForeground,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            _recentDocs.isEmpty ? '选择一份 PDF 开始阅读' : '没有匹配的文档',
+            style: textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w500),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            '自动记忆页码与笔迹 · 书籍双页对开 · 论文可调分屏',
+            style: textTheme.bodySmall,
+          ),
+          if (_recentDocs.isEmpty) ...[
+            const SizedBox(height: 18),
+            _MacTintedActionButton(
+              icon: Icons.folder_open_outlined,
+              label: '从本地选择文件',
+              onPressed: _pickAndOpenPdf,
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCoverGrid(
+    List<LibraryDocEntry> docs,
+    RoseDeviceProfile profile,
+  ) {
+    return GridView.builder(
+      key: ValueKey('grid_${_selectedFilter}_${docs.length}'),
+      padding: const EdgeInsets.all(24),
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 204,
+        mainAxisExtent: 292,
+        crossAxisSpacing: 22,
+        mainAxisSpacing: 24,
+      ),
+      itemCount: docs.length,
+      itemBuilder: (_, index) {
+        final doc = docs[index];
+        return _MacCoverCard(
+          doc: doc,
+          sizeLabel: _formatSize(doc.fileSizeBytes),
+          relyOnHover: profile.relyOnHover,
+          onTap: () => _openReader(doc),
+          onToggleKind: () {
+            final updated = doc.copyWith(isPaper: !doc.isPaper);
+            setState(() {
+              final i = _recentDocs.indexWhere((d) => d.docId == doc.docId);
+              if (i >= 0) _recentDocs[i] = updated;
+            });
+            _persistDoc(updated);
+          },
+          onRemove: () => _deleteDoc(doc),
+        );
+      },
+    );
+  }
+
+  Widget _buildListView(
+    List<LibraryDocEntry> docs,
+    RoseDeviceProfile profile,
+  ) {
+    final p = context.rose;
+    return ListView.separated(
+      key: ValueKey('list_${_selectedFilter}_${docs.length}'),
+      padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+      itemCount: docs.length,
+      separatorBuilder: (_, _) => Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Divider(height: 1, color: p.border.withValues(alpha: 0.55)),
+      ),
+      itemBuilder: (_, index) {
+        final doc = docs[index];
+        return _MacDocListRow(
+          doc: doc,
+          sizeLabel: _formatSize(doc.fileSizeBytes),
+          relyOnHover: profile.relyOnHover,
+          onTap: () => _openReader(doc),
+          onToggleKind: () {
+            final updated = doc.copyWith(isPaper: !doc.isPaper);
+            setState(() {
+              final i = _recentDocs.indexWhere((d) => d.docId == doc.docId);
+              if (i >= 0) _recentDocs[i] = updated;
+            });
+            _persistDoc(updated);
+          },
+          onRemove: () => _deleteDoc(doc),
+        );
+      },
+    );
+  }
+}
+
+/// Apple Books / Craft–style PDF cover card with live page-1 PDFium thumbnail.
+class _MacCoverCard extends StatefulWidget {
+  const _MacCoverCard({
+    required this.doc,
+    required this.sizeLabel,
+    required this.relyOnHover,
+    required this.onTap,
+    required this.onToggleKind,
+    required this.onRemove,
+  });
+
+  final LibraryDocEntry doc;
+  final String sizeLabel;
+  final bool relyOnHover;
+  final VoidCallback onTap;
+  final VoidCallback onToggleKind;
+  final VoidCallback onRemove;
+
+  @override
+  State<_MacCoverCard> createState() => _MacCoverCardState();
+}
+
+class _MacCoverCardState extends State<_MacCoverCard> {
+  bool _hovered = false;
+  bool _pressed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.rose;
+    final textTheme = Theme.of(context).textTheme;
+    final fileExists = File(widget.doc.filePath).existsSync();
+    final progressText = widget.doc.pageCount > 0
+        ? 'p.${widget.doc.currentPage}/${widget.doc.pageCount}'
+        : widget.sizeLabel;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _pressed = false;
+      }),
+      child: GestureDetector(
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTap: widget.onTap,
+        child: AnimatedScale(
+          scale: _pressed ? 0.975 : 1.0,
+          duration: MacMotion.micro,
+          curve: MacMotion.spring,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Cover Sheet with subtle hover lift
+              Expanded(
+                child: AnimatedContainer(
+                  duration: MacMotion.standard,
+                  curve: MacMotion.spring,
+                  transform: Matrix4.translationValues(
+                    0,
+                    _hovered ? -3.0 : 0.0,
+                    0,
+                  ),
+                  decoration: BoxDecoration(
+                    color: p.isDark
+                        ? const Color(0xFF0E2A47)
+                        : const Color(0xFFFFFDF8),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: _hovered
+                          ? p.primary.withValues(alpha: 0.55)
+                          : p.border,
+                      width: _hovered ? 1.1 : 0.8,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: p.isDark
+                            ? Colors.black.withValues(
+                                alpha: _hovered ? 0.45 : 0.28,
+                              )
+                            : const Color(0xFF102A43).withValues(
+                                alpha: _hovered ? 0.14 : 0.07,
+                              ),
+                        blurRadius: _hovered ? 18 : 10,
+                        offset: Offset(0, _hovered ? 8 : 4),
+                      ),
+                    ],
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (fileExists)
+                        PdfDocumentViewBuilder.file(
+                          widget.doc.filePath,
+                          builder: (context, document) {
+                            if (document == null || document.pages.isEmpty) {
+                              return _CoverPlaceholder(
+                                isPaper: widget.doc.isPaper,
+                              );
+                            }
+                            return ColoredBox(
+                              color: const Color(0xFFFAF8F3),
+                              child: PdfPageView(
+                                document: document,
+                                pageNumber: 1,
+                                alignment: Alignment.center,
+                              ),
+                            );
+                          },
+                        )
+                      else
+                        _CoverPlaceholder(isPaper: widget.doc.isPaper),
+
+                      // Hover / Tablet quick actions in top-right frosted pill
+                      Positioned(
+                        top: 6,
+                        right: 6,
+                        child: AnimatedOpacity(
+                          duration: MacMotion.micro,
+                          opacity:
+                              (!widget.relyOnHover || _hovered) ? 1.0 : 0.0,
+                          child: MacFrostedSurface(
+                            borderRadius: BorderRadius.circular(8),
+                            blurSigma: 12,
+                            elevated: false,
+                            padding: const EdgeInsets.all(2),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                MacIconButton(
+                                  icon: widget.doc.isPaper
+                                      ? Icons.menu_book_outlined
+                                      : Icons.article_outlined,
+                                  tooltip: widget.doc.isPaper
+                                      ? '归类为书籍'
+                                      : '归类为论文',
+                                  size: 24,
+                                  iconSize: 14,
+                                  onPressed: widget.onToggleKind,
+                                ),
+                                MacIconButton(
+                                  icon: Icons.close_rounded,
+                                  tooltip: '移除',
+                                  size: 24,
+                                  iconSize: 14,
+                                  onPressed: widget.onRemove,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+
+                      // Subtle bottom reading progress hairline
+                      if (widget.doc.pageCount > 0)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: Container(
+                            height: 3,
+                            color: p.sidebar.withValues(alpha: 0.7),
+                            alignment: Alignment.centerLeft,
+                            child: FractionallySizedBox(
+                              widthFactor: widget.doc.progress,
+                              child: Container(color: p.primary),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                widget.doc.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: textTheme.bodyMedium?.copyWith(
+                  fontSize: 13,
+                  height: 1.35,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Row(
+                children: [
+                  Text(
+                    widget.doc.isPaper ? '论文' : '书籍',
+                    style: textTheme.bodySmall?.copyWith(fontSize: 11.5),
+                  ),
+                  Text(
+                    ' · ',
+                    style: textTheme.bodySmall?.copyWith(fontSize: 11.5),
+                  ),
+                  Text(
+                    progressText,
+                    style: textTheme.labelMedium?.copyWith(
+                      fontSize: 11,
+                      color: p.mutedForeground,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CoverPlaceholder extends StatelessWidget {
+  const _CoverPlaceholder({required this.isPaper});
+  final bool isPaper;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.rose;
+    return Center(
+      child: Icon(
+        isPaper ? Icons.article_outlined : Icons.menu_book_outlined,
+        size: 28,
+        color: p.mutedForeground.withValues(alpha: 0.5),
       ),
     );
   }
@@ -510,7 +925,7 @@ class _MacSidebarRowState extends State<_MacSidebarRow> {
             child: AnimatedContainer(
               duration: MacMotion.micro,
               curve: MacMotion.spring,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7.5),
               decoration: BoxDecoration(
                 color: bg,
                 borderRadius: BorderRadius.circular(7),
@@ -555,8 +970,9 @@ class _MacSidebarRowState extends State<_MacSidebarRow> {
   }
 }
 
-class _MacPrimaryButton extends StatefulWidget {
-  const _MacPrimaryButton({
+/// Understated macOS glass-tinted primary button (replaces heavy solid bright blocks).
+class _MacTintedActionButton extends StatefulWidget {
+  const _MacTintedActionButton({
     required this.icon,
     required this.label,
     required this.onPressed,
@@ -567,16 +983,24 @@ class _MacPrimaryButton extends StatefulWidget {
   final VoidCallback onPressed;
 
   @override
-  State<_MacPrimaryButton> createState() => _MacPrimaryButtonState();
+  State<_MacTintedActionButton> createState() => _MacTintedActionButtonState();
 }
 
-class _MacPrimaryButtonState extends State<_MacPrimaryButton> {
+class _MacTintedActionButtonState extends State<_MacTintedActionButton> {
   bool _hovered = false;
   bool _pressed = false;
 
   @override
   Widget build(BuildContext context) {
     final p = context.rose;
+    final fill = p.isDark
+        ? p.primary.withValues(alpha: _hovered ? 0.24 : 0.16)
+        : p.primary.withValues(alpha: _hovered ? 0.92 : 1.0);
+    final fg = p.isDark ? p.primary : p.primaryForeground;
+    final rim = p.isDark
+        ? p.primary.withValues(alpha: _hovered ? 0.55 : 0.34)
+        : Colors.transparent;
+
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -595,24 +1019,23 @@ class _MacPrimaryButtonState extends State<_MacPrimaryButton> {
           curve: MacMotion.spring,
           child: AnimatedContainer(
             duration: MacMotion.micro,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6.5),
             decoration: BoxDecoration(
-              color: _hovered
-                  ? p.primary.withValues(alpha: 0.90)
-                  : p.primary,
-              borderRadius: BorderRadius.circular(8),
+              color: fill,
+              borderRadius: BorderRadius.circular(7.5),
+              border: Border.all(color: rim, width: 0.9),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(widget.icon, size: 16, color: p.primaryForeground),
-                const SizedBox(width: 6),
+                Icon(widget.icon, size: 15, color: fg),
+                const SizedBox(width: 5),
                 Text(
                   widget.label,
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                        color: p.primaryForeground,
+                        color: fg,
                         fontWeight: FontWeight.w600,
-                        fontSize: 13,
+                        fontSize: 12.5,
                       ),
                 ),
               ],
@@ -672,12 +1095,12 @@ class _MacDocListRowState extends State<_MacDocListRow> {
           child: AnimatedContainer(
             duration: MacMotion.micro,
             curve: MacMotion.spring,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 13),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
             decoration: BoxDecoration(
               color: _hovered
                   ? p.foreground.withValues(alpha: p.isDark ? 0.05 : 0.04)
                   : Colors.transparent,
-              borderRadius: BorderRadius.circular(9),
+              borderRadius: BorderRadius.circular(8),
             ),
             child: Row(
               children: [
@@ -685,7 +1108,7 @@ class _MacDocListRowState extends State<_MacDocListRow> {
                   widget.doc.isPaper
                       ? Icons.article_outlined
                       : Icons.menu_book_outlined,
-                  size: 18,
+                  size: 17,
                   color: p.primary,
                 ),
                 const SizedBox(width: 14),
@@ -716,7 +1139,7 @@ class _MacDocListRowState extends State<_MacDocListRow> {
                       ),
                       MacIconButton(
                         icon: Icons.close_rounded,
-                        tooltip: '从最近列表移除',
+                        tooltip: '从书库移除',
                         size: 26,
                         iconSize: 15,
                         onPressed: widget.onRemove,
@@ -725,6 +1148,16 @@ class _MacDocListRowState extends State<_MacDocListRow> {
                     ],
                   ),
                 ),
+                if (widget.doc.pageCount > 0) ...[
+                  Text(
+                    'p.${widget.doc.currentPage}/${widget.doc.pageCount}',
+                    style: textTheme.labelMedium?.copyWith(
+                      fontSize: 11.5,
+                      color: p.mutedForeground,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                ],
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 7,
@@ -743,7 +1176,7 @@ class _MacDocListRowState extends State<_MacDocListRow> {
                 ),
                 const SizedBox(width: 14),
                 SizedBox(
-                  width: 64,
+                  width: 62,
                   child: Text(
                     widget.sizeLabel,
                     textAlign: TextAlign.right,
